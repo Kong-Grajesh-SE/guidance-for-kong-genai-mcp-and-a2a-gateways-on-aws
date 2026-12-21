@@ -1,350 +1,43 @@
-> **Concept doc. No commands.** It shows LLM (red), MCP (blue) and A2A (gold) traffic sharing one Kong data plane on EKS. Back to the [README](../../README.md#architecture).
+> **Concept doc. No commands.** How LLM, MCP and A2A traffic share one Kong AI Gateway data plane on Fargate. Back to the [README](../../README.md#architecture).
 
-# The Agentic AI Application
+# All three flows, one gateway
 
+![Reference architecture: apps and agents call an NLB with a Kong Identity token; Kong AI Gateway on ECS Fargate signs calls to Bedrock, Bedrock Guardrails and AgentCore with its task role, and turns a REST API into MCP tools; Konnect manages configuration](../../images/architecture/01-reference-architecture.svg)
+*The reference architecture this guide deploys.*
 
-This diagram presents a comprehensive AI Gateway architecture that combines LLM routing, MCP tool orchestration, and Agent-to-Agent (A2A) communication using Kong Gateway, AWS Bedrock AgentCore, and Amazon EKS.
+An agent doing real work makes three kinds of calls: it asks a **model** what to do, calls **tools** to do it, and hands sub-tasks to **other agents**. Each kind needs the same things: to know who is calling, to limit them, to log what happened and to hold the right credentials for the upstream. Kong AI Gateway gives each kind its own entity, then applies the same identity, policies and analytics to all of them.
 
-![All-Flows](../../images/architecture/05-all-flows.png)
+| Traffic | Kong entity | Endpoint in this guide | Upstream | Kong authenticates to the upstream with |
+|---|---|---|---|---|
+| **LLM** | AI Model `bedrock-chat` + Model Provider `aws-bedrock` | `/llm/v1/chat/completions` (OpenAI format) | Amazon Bedrock Converse API | SigV4, ECS task role |
+| **MCP** | AI MCP Server `inventory-mcp` (`conversion-listener`) | `/mcp` (Streamable HTTP) | A REST API (the `echo-api` sidecar) | Nothing needed: it's on `localhost` |
+| **A2A** | AI Agent `hello-agent` (`a2a`) | `/a2a` (A2A JSON-RPC) | Bedrock AgentCore Runtime | SigV4, ECS task role |
 
-The design demonstrates how a single gateway layer can unify:
+## What they share
 
-* AI model access,
-* MCP tool invocation,
-* multi-agent communication,
-* observability,
-* security,
-* and governance.
+- **One identity.** The same `kong-identity` auth strategy (Step 3) is attached to all three, so one Kong Identity token works everywhere. The token's `client_id` maps to one AI Consumer, `demo-agent`. Calls without a valid token get a `401` from Kong before any upstream is touched.
+- **One AWS identity.** Kong reaches AWS only through the Fargate task role. Callers never hold AWS credentials, and AWS sees exactly one principal that you can scope, audit and revoke in IAM.
+- **One place for policy.** AI Policies such as `ai-aws-guardrails` or `ai-rate-limiting-advanced` attach to a model, a consumer or a consumer group, or apply globally. The same policy types work on any provider published on the gateway.
+- **One analytics view.** Konnect records each request with its consumer: tokens and cost for model calls, tool names for MCP, task metadata for A2A. With the optional Step 7, the same requests also show up as OpenTelemetry traces in X-Ray and metrics in CloudWatch.
+- **One declarative source.** All of it lives in the kongctl files under [`config/kongctl/`](../../config/kongctl/), applied in order.
 
-The architecture is divided into several interconnected domains.
+## A realistic chain
 
-⸻
+A support agent running on AgentCore gets a question. With this setup:
 
-1. User and Agent Runtime Layer
+1. It asks `bedrock-chat` for a plan: an **LLM** call. Kong checks the token and runs the guardrail and the token limit, then signs the call to Bedrock.
+2. The plan says "check stock for SKU KONG-123", so the agent calls `check-inventory`: an **MCP** call. Kong checks the same token and calls the inventory REST API.
+3. It hands the order follow-up to another agent: an **A2A** call. Kong checks the same token and signs the call to that agent's AgentCore runtime.
 
-On the upper-left side, a User interacts with Agent2, which runs inside AWS Bedrock AgentCore.
+All three show up in Konnect under the same consumer, and none of them needed a credential other than one short-lived token.
 
-Agent2 exposes:
+## What this guide doesn't build yet
 
-* Kong MCP & LLM Routes
+These parts of the picture appear in Kong's and AWS's docs, but have no steps here yet:
 
-These routes allow the agent to:
+- A second model provider with failover, or semantic routing between models.
+- Semantic caching (needs ElastiCache or MemoryDB as the vector store).
+- Dollar budgets with Kong Identity Principals.
+- Proxying MCP servers hosted on AgentCore Gateway (`upstream-server` with SigV4).
 
-* invoke LLMs,
-* access MCP tools,
-* and communicate with other agents through Kong-managed interfaces.
-
-Within the same AgentCore environment there is also:
-
-* MCP Server1, exposing:
-    * MCP Tool1
-
-This demonstrates that Bedrock AgentCore can host:
-
-* agents,
-* MCP servers,
-* and tool runtimes together.
-
-⸻
-
-2. Kong Agent Gateway (Central Data Plane)
-
-The bottom section represents the centralized runtime layer:
-
-Kong Agent Gateway – MCP/LLM Gateway – Data Plane Node – Amazon EKS
-
-This is the operational heart of the architecture.
-
-The gateway runs on Amazon EKS and acts as:
-
-* an AI gateway,
-* an MCP gateway,
-* and an A2A communication hub.
-
-It centralizes all traffic mediation and policy enforcement.
-
-⸻
-
-3. Three Distinct Communication Flows
-
-The diagram color-codes the different AI interaction patterns.
-
-⸻
-
-Red Flow — LLM Requests
-
-The red arrows represent LLM traffic.
-
-Flow:
-
-1. Agent2 sends requests through Kong LLM Routes.
-2. Requests enter the Kong LLM Route.
-3. Traffic is processed by the:
-    * AI Proxy Advanced Plugin
-4. Requests are forwarded to external LLM providers.
-
-The AI Proxy Advanced Plugin likely provides:
-
-* model abstraction,
-* provider routing,
-* failover,
-* retries,
-* prompt governance,
-* token management,
-* and AI observability.
-
-This effectively transforms Kong into an enterprise-grade LLM gateway.
-
-⸻
-
-Blue Flow — MCP Requests
-
-The blue arrows represent MCP protocol communication.
-
-Flow:
-
-1. Agent2 invokes MCP tools through Kong MCP Routes.
-2. Requests reach the Kong Gateway MCP layer.
-3. MCP traffic is handled by the:
-    * AI MCP Proxy Plugin
-4. Requests are forwarded to:
-    * internal MCP tools,
-    * external MCP servers,
-    * or traditional backend services.
-
-The gateway exposes:
-
-* MCP Tool1
-* MCP Tool N
-
-These tools are brokered through Kong before reaching:
-
-* Services,
-* REST APIs,
-* or external MCP Servers.
-
-This enables:
-
-* centralized MCP governance,
-* tool federation,
-* dynamic tool discovery,
-* and secure tool invocation.
-
-⸻
-
-Gold Flow — A2A Requests
-
-The gold arrows represent Agent-to-Agent communication.
-
-A2A requests pass through:
-
-* the Kong A2A Route
-* and the AI A2A Proxy Plugin
-
-This allows:
-
-* Agent2 (inside Bedrock AgentCore)
-* and Agent1 (inside the E2B Sandbox)
-
-to communicate securely through the gateway.
-
-This creates a federated multi-agent environment where agents can operate across isolated runtimes.
-
-⸻
-
-4. E2B Sandbox Integration
-
-On the upper-right side:
-
-Agent1 inside E2B Sandbox
-
-This demonstrates isolated agent execution environments.
-
-The E2B Sandbox provides:
-
-* secure code execution,
-* isolated runtime environments,
-* ephemeral workloads,
-* and potentially tool execution containment.
-
-Agent1 exposes a:
-
-* Kong A2A Route
-
-allowing it to participate in the governed agent ecosystem.
-
-⸻
-
-5. Plugins and Governance
-
-The Kong data plane includes several AI-focused plugins.
-
-⸻
-
-AI A2A Proxy Plugin
-
-Handles:
-
-* agent-to-agent communication,
-* routing,
-* mediation,
-* and interoperability.
-
-⸻
-
-AI MCP Proxy Plugin
-
-Handles:
-
-* MCP protocol routing,
-* tool orchestration,
-* MCP federation,
-* and service translation.
-
-⸻
-
-AI Proxy Advanced Plugin
-
-Handles:
-
-* LLM traffic management,
-* model abstraction,
-* provider integration,
-* and AI policy enforcement.
-
-⸻
-
-AI Rate Limiting Plugin
-
-Protects:
-
-* LLM providers,
-* MCP tools,
-* and agents from excessive consumption.
-
-This is critical for:
-
-* token cost control,
-* abuse prevention,
-* and platform stability.
-
-⸻
-
-OTel Plugin
-
-Exports telemetry to the observability stack.
-
-Provides:
-
-* tracing,
-* metrics,
-* logs,
-* and distributed AI observability.
-
-⸻
-
-6. External Integrations
-
-On the right side, the gateway communicates with:
-
-Traditional Services
-
-Using:
-
-* REST requests
-
-External MCP Servers
-
-Using:
-
-* MCP requests
-
-This demonstrates Kong acting as a unified interoperability layer between:
-
-* AI agents,
-* MCP ecosystems,
-* APIs,
-* and backend enterprise services.
-
-⸻
-
-7. Konnect Control Plane
-
-At the top center:
-
-Konnect Control Plane
-
-Administrators manage:
-
-* routes,
-* plugins,
-* security policies,
-* observability,
-* and gateway configuration.
-
-The dotted lines indicate:
-
-* control plane communication,
-* separate from runtime data traffic.
-
-This follows a classic:
-
-* centralized control plane,
-* distributed data plane architecture.
-
-⸻
-
-8. Observability and Metering
-
-On the far right:
-
-OpenTelemetry Observability Stack
-
-Receives telemetry exported from the gateway.
-
-Supports:
-
-* distributed tracing,
-* AI monitoring,
-* request correlation,
-* and operational analytics.
-
-Konnect Metering & Billing
-
-Tracks:
-
-* AI usage,
-* model consumption,
-* MCP utilization,
-* and potentially tenant billing.
-
-⸻
-
-Architectural Significance
-
-This architecture illustrates a next-generation enterprise AI platform where Kong acts as:
-
-* an LLM Gateway
-* an MCP Gateway
-* an Agent Gateway
-* and an AI governance layer
-
-across multiple execution environments.
-
-The platform enables:
-
-* governed LLM access,
-* secure tool orchestration,
-* multi-agent interoperability,
-* protocol mediation,
-* observability,
-* and scalable AI infrastructure.
-
-It effectively unifies:
-
-* AI inference,
-* agent orchestration,
-* MCP ecosystems,
-* and enterprise services
-
-under a single API and policy control layer.
+Each step's **Go further** section points at the relevant docs.

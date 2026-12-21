@@ -1,46 +1,47 @@
-> **Concept doc. No commands.** It explains how Bedrock AgentCore (agent runtime) and Kong AI Gateway (connectivity and governance) split the work. Back to the [README](../../README.md#architecture).
+> **Concept doc. No commands.** How Amazon Bedrock AgentCore (where agents run) and Kong AI Gateway (how agents connect) split the work. Back to the [README](../../README.md#architecture).
 
 # Kong AI Gateway and Amazon Bedrock AgentCore
 
+![A2A flow: a calling agent gets a Kong Identity token, calls Kong, and Kong signs the call to AgentCore Runtime with SigV4 using its ECS task role](../../images/step4-a2a/01-a2a-flow.svg)
+*Step 4's A2A path: an OAuth2 token in, a SigV4 signature out.*
 
-This architecture illustrates a production-ready AI and agentic application platform built on top of the **Kong Konnect Platform** and **Amazon Bedrock AgentCore**, integrating AI gateways, MCP-based tool orchestration, Agent-to-Agent communication, Observability, and centralized governance across distributed environments.
+## Two jobs, two products
 
-![Kong AI Gateway & Amazon Bedrock AgentCore](../../images/architecture/03-kong-ai-gateway-agentcore.png)
+**AgentCore runs agents.** AgentCore Runtime hosts agent code and scales it. It keeps sessions isolated and checks every inbound call, by default with IAM (SigV4). AgentCore Gateway turns APIs into MCP tools for agents, and AgentCore Identity holds the credentials agents use outbound.
 
-At the core of the design is the separation between the control plane and the distributed AI execution environments. The centralized **Konnect Control Plane** provides administrative governance, configuration management, policy distribution, observability integration, and metering capabilities for all AI traffic and agent interactions across the platform. Administrators use this layer to manage APIs, AI routing policies, security controls, telemetry, and operational governance consistently across clusters and environments.
+**Kong AI Gateway connects them.** It puts one front door, with one identity and one set of policies, in front of everything an agent calls or is called by:
 
-On the execution layer, the architecture deploys **Kong AI Gateway Data Plane Nodes** into **Amazon EKS**, providing scalable and secure runtime enforcement for AI workloads running on their own environments. The platform exposes three specialized gateway capabilities:
+- models, on Bedrock and elsewhere
+- MCP tools, from REST APIs or existing MCP servers
+- other agents, on AgentCore and elsewhere
 
-* **Kong LLM Gateway** for managing and routing requests to large language model providers such as **Amazon Bedrock**, **OpenAI** and **Anthropic**.
-* **Kong MCP Gateway** for securely exposing and governing **Model Context Protocol (MCP)** Servers and Tools.
-* **Kong Agent Gateway** for enabling **Agent-to-Agent (A2A)** communication patterns and intelligent orchestration between distributed AI agents
+Neither replaces the other. AgentCore makes agents easy to run. Kong keeps the traffic between agents, models and tools governed as their number grows.
 
-Within the **Amazon Bedrock AgentCore** environment, Agent1 interacts with external LLM providers and MCP tools through Kong-managed LLM and MCP routes. MCP Server1 exposes tool interfaces that can be securely consumed by agents while remaining governed through centralized gateway policies. This pattern enables standardized authentication, rate limiting, observability, and policy enforcement across all tool invocations and model interactions.
+## How they meet in this guide
 
-A second execution environment demonstrates the hybrid, distributed and multi-agent nature of the architecture. Agent2 and MCP Server2 operate independently running on different runtimes.
+| Concern | AgentCore | Kong AI Gateway |
+|---|---|---|
+| Where the agent's code runs | ✅ Runtime | |
+| Who may call the agent | IAM: only the Kong task role (SigV4) | Kong Identity tokens, checked per request, mapped to consumers |
+| Agents and clients outside AWS | Would need AWS credentials | Need only an OAuth2 token |
+| Agent Card discovery | Serves the card | Rewrites the card's URLs to the gateway, so callers never learn the runtime URL |
+| Limits and analytics across agents, models and tools | Per service | One consumer identity across A2A, MCP and LLM traffic |
+| Logs and traces | Runtime logs in CloudWatch | Per-request analytics in Konnect; GenAI traces and metrics in X-Ray and CloudWatch (Step 7) |
 
+## Why SigV4, and not a shared token
 
-## Kong AI Gateway
-Through the **Kong Agent Gateway** and **AI A2A Proxy Plugin** capabilities, agents can securely communicate, delegate tasks, and exchange contextual workflows across environments and clusters.
+AgentCore Runtime accepts **either** IAM (SigV4) **or** JWT bearer tokens for inbound auth, not both ([AWS docs](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-oauth.html)). Kong AI Gateway 2.x can sign upstream calls with SigV4 (`upstream.auth.type: aws` on the AI Agent), so the runtime keeps IAM:
 
-The architecture also incorporates enterprise-grade operational controls through:
-* OpenTelemetry-based distributed tracing and observability
-* AI-aware rate limiting and traffic governance
-* Centralized metering and billing
-* Unified policy enforcement across AI providers and agent ecosystems
+- **Only one principal can invoke the agent:** Kong's task role. You see and revoke that in IAM like any other access.
+- **Callers' tokens stop at the gateway.** AgentCore never has to trust a third-party issuer, and a leaked caller token can't be replayed straight to AWS.
+- **One runtime.** The 3.x version of this guide needed a second, JWT-authorized runtime because Kong couldn't sign. That's gone.
 
-By abstracting AI providers, MCP tool servers, and agent communication behind **Kong AI Gateway** layer, the platform delivers a secure, observable, and extensible foundation for enterprise AI adoption. This approach enables organizations to standardize AI governance while supporting heterogeneous LLM providers, distributed agent frameworks, and rapidly evolving MCP ecosystems without tightly coupling applications to individual vendors or protocols.
+## Agents inside AgentCore calling out
 
+The same gateway works in the other direction. An agent running on AgentCore can use Kong for its own outbound calls:
 
-## Amazon Bedrock AgentCore
-Within this architecture, **AWS Bedrock AgentCore** acts as the runtime environment responsible for hosting and executing enterprise AI agents and MCP Servers.
+- `https://kong-dp.<domain>/llm/v1` for models (Step 6)
+- `/mcp` for tools (Step 5)
+- `/a2a` routes for other agents (Step 4)
 
-**AgentCore** provides the execution framework where agents maintain conversational state, reasoning logic, task orchestration, and tool invocation capabilities. Rather than directly embedding connectivity logic to individual LLM providers or MCP services, agents running inside AgentCore rely on the **Kong AI Gateway** layer for external communication, governance, and policy enforcement.
-
-In this design, **AgentCore** serves several important functions:
-* **LLM** Abstraction and Provider Independence: Instead of tightly coupling agents to a specific model provider, **AgentCore** delegates LLM access through **Kong LLM Gateway** routes. This abstraction enables dynamic routing across providers such as OpenAI and Anthropic while supporting governance policies like rate limiting, failover, token tracking, and traffic control.
-* **Tool** Orchestration through MCP: Agents running in **AgentCore** interact with MCP Servers through **Kong MCP Gateway** routes. This allows agents to discover and consume MCP tools using standardized protocols while keeping security, authentication, and observability centralized at the gateway layer.
-* **Agent** Runtime Execution: AgentCore hosts the lifecycle of AI agents, including prompt orchestration, reasoning chains, memory management, and workflow execution. Agents can coordinate multi-step tasks while dynamically invoking external tools and models.
-* **Multi-Agent** Coordination: **AgentCore** enables multiple agents to operate collaboratively across distributed environments. Through the **Kong Agent Gateway** and **A2A Proxy Plugin** capabilities, agents can securely communicate with other agents, delegate subtasks, and participate in broader agentic workflows.
-
-In summary, **AgentCore** focuses on agent execution logic while **Kong** handles cross-cutting concerns such as authentication, authorization, observability, telemetry export, metering, and AI governance. This separation of responsibilities simplifies agent development while strengthening operational control.
+It needs a Kong Identity token, which AgentCore Identity can hold as an OAuth2 credential provider. The agent then needs no model API keys and no per-tool credentials.

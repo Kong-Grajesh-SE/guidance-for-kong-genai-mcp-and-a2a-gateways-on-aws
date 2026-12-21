@@ -1,42 +1,89 @@
 # Known issues
 
-These are open issues to resolve before this guide is used in production. Back to the [README](../README.md).
+These are open issues to resolve before this guide is used in production or on stage. Back to the [README](../README.md).
 
-Steps 1 to 5 were run end to end in November 2026 with Kong Gateway `3.14.0.3`, Kong Operator `2.1.5`, AgentCore CLI `1.1.0`, `a2a-sdk` `1.3.1`, decK `1.70` and EKS `1.35`. The fixes from that run are in the step docs. What's left is below.
+## Status of this version
+
+This version moves the guide from Kong Gateway 3.14 plugins on EKS to **Kong AI Gateway 2.4.1 on Amazon ECS with AWS Fargate**, configured with **kongctl 1.33**. It has **not yet been run end to end**.
+
+What has been checked so far:
+
+| Check | Result |
+|---|---|
+| Both CloudFormation templates, with `cfn-lint` 1.64 for `us-west-2` | No errors or warnings |
+| The Step 7 dashboard JSON and the ADOT collector config embedded in the template, rendered as CloudFormation would | Valid JSON and valid YAML |
+| Every kongctl resource, against kongctl 1.33's own JSON Schemas (`scripts/validate-config.sh`) | All 12 resources valid |
+| Every AI Policy's `config` (guardrail, rate limit, OpenTelemetry), against the policy's reference schema in Kong's 2.4 docs | No unknown keys or bad enum values, no missing required fields |
+| `scripts/verify.sh` and the shell snippets | `bash -n` syntax check |
+| `code/a2a/client_1.py` | Compiles; fails cleanly when variables are missing |
+| The AgentCore part of Step 4 | Unchanged from the November 2026 tested run (AgentCore CLI 1.1.0, `a2a-sdk` 1.3.1) |
+
+The validator was also tested against deliberately broken files, and caught a misspelled field, a bad enum value and an unknown policy key.
+
+## Verify on the first live run
+
+These follow Kong's documentation but have no worked example for this exact setup. Check them first. Each lists a fallback.
+
+1. **Kong picks up the ECS task role from the AWS default credential chain.** The Bedrock provider, the AgentCore agent and the guardrail policy all use `auth.type: aws` (or no keys) without access keys. Kong documents "the default AWS credentials provider chain" but doesn't name ECS container credentials (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`).
+   - **Test:** Step 4's call through Kong. A `403` naming no role, or a credentials error in Kong's log, means the chain didn't see the task role.
+   - **Fallback:** ask Kong support how AI Gateway 2.4 reads ECS container credentials. Don't fall back to static keys for an event build.
+2. **The SigV4 signing service for the AgentCore agent.** Kong's docs say MCP servers sign as `bedrock-agentcore` by default, and name AgentCore Runtime as an Agent use case, but don't say how the service name is derived for agents. **Test:** Step 4's call through Kong. `InvalidSignatureException` points here.
+3. **The Agent Card through Kong.** Kong documents rewriting the card's URLs to the gateway, but not with AgentCore's `/invocations` path. **Test:** `verify.sh`'s card check.
+4. **The Kong Identity client secret capture.** kongctl writes the secret to `--secret-output-dir`, but its file layout isn't documented. Step 3's `jq` expression assumes JSON with a `client_secret` field, and tells you what to do if it's empty. **Fix Step 3 with the real layout after the first run.**
+5. **`/status/ready` as the NLB health check.** Kong documents it for data planes: `200` once a configuration is loaded. If the stack's service never stabilizes although Konnect shows the nodes connected, switch the target group to `/status` (liveness) and investigate.
+6. **The A2A wire format through Kong.** AI Gateway 2.0 moved to the A2A 1.0 wire format. The guide sends A2A 1.0 (`SendMessage`), and `server_1.py` keeps 0.3 compatibility. If the call through Kong fails while the direct `awscurl` call works, compare the two with `logging.payloads: true` on the agent.
+7. **Step 7: X-Ray and Kong's trace IDs.** Kong generates W3C trace IDs, and the ADOT `awsxray` exporter sends them to X-Ray, which accepts W3C IDs. If the collector logs invalid trace ID errors, export traces to X-Ray's OTLP endpoint instead (CloudWatch Transaction Search), or set `propagation.default_format: aws` on the policy.
+8. **Step 7: metric names and dashboard widgets.** The dashboard searches for the metric names in Kong's GenAI metrics reference (`gen_ai.client.token.usage`, `kong.gen_ai.a2a.request.count` and others). Compare them with `aws cloudwatch list-metrics --namespace KongAIGateway` on the first run, and adjust the `SEARCH()` expressions if they differ.
+9. **The guardrail's rejection response.** `verify.sh` treats any 4xx (other than 401 and 429) on the investment-advice prompt as "blocked". Record the actual status and body, and tighten the check.
 
 ## Design
 
-1. **Kong can't sign requests to AgentCore with IAM.** The `ai-a2a-proxy` plugin in Kong 3.14 has only `max_request_body_size` and `logging.*` settings, with no upstream authentication. Step 3 therefore gives the AgentCore runtime JWT inbound auth that trusts Kong Identity, and Kong passes the caller's token through. If a later Kong version adds upstream AWS IAM auth to this plugin, Step 3 could go back to a single SigV4 runtime, with Kong signing through its Pod Identity role.
-2. **Step 3 deploys two runtimes.** The `agent` runtime (SigV4) exists only for the direct `awscurl` test. It isn't used afterwards, but it stays deployed until you remove it.
-3. **AgentCore checks only the token's `client_id`.** The runtime's authorizer sets `allowedClients`. Consider adding `allowedAudience` (`http://kong.dev`) or `allowedScopes` too.
+10. **The token limit counts per task.** `ai-rate-limiting-advanced` uses the `local` strategy, so with two Fargate tasks the effective limit is up to twice the configured one. For exact shared limits, add ElastiCache or MemoryDB and set `strategy: redis`.
+11. **One NAT gateway.** The foundation stack uses one NAT gateway to keep costs down, so losing its Availability Zone cuts both tasks off from Konnect and AWS APIs. Traffic keeps flowing on the last configuration, but nothing updates. Use one NAT gateway per AZ, or VPC endpoints for Bedrock, Bedrock AgentCore, Secrets Manager, ECR and CloudWatch Logs, in production.
+12. **Dollar budgets aren't configured.** Konnect AI cost management budgets need Kong Identity Principals on the auth strategy. Step 6 describes them under **Go further**.
 
 ## Security and privacy
 
-4. **Possible AWS account ID in the docs.** Check sample outputs for 12-digit account numbers (for example inside URL-encoded runtime ARNs) and replace them with `<YOUR_AWS_ACCOUNT>`.
-5. **Kong checks tokens only from Step 5 on.** Between Steps 3 and 5, Kong forwards every `/a2a` call to AgentCore, which rejects calls without a valid token. In production, apply the Step 5 plugin before exposing the route. The A2A section also describes a Key Auth plugin that the config doesn't include.
-6. **The `/mcp` route has no authentication.** Step 4's MCP server is public. Protect it (for example with Kong's MCP OAuth2 plugin) before pointing it at real APIs.
-7. **The client secret is stored in the OpenID Connect plugin's config** in Konnect. Use a Konnect vault reference for production.
-8. **`log_payloads: true`** on the A2A route logs full request and response bodies.
-9. **The IAM policy is broad, and no step uses it yet.** `bedrock-policy` uses `"Resource": "*"` for every action, including `secretsmanager:ListSecrets` / `GetSecretValue`. Scope it to specific model, guardrail, runtime and secret ARNs. Also confirm `bedrock:CallWithBearerToken` is needed.
-10. **TLS policy.** The NLB uses `ELBSecurityPolicy-TLS-1-2-2017-01`. Consider a current TLS 1.3 policy. Port 80 is also open in plain HTTP.
+13. **The task role uses wildcards.** It allows any foundation model and inference profile, and any guardrail and AgentCore runtime, in this account and region. Narrow it to the model, guardrail and runtime ARNs you use.
+14. **The NLB is internet-facing.** Ingress is limited to `AllowedIngressCidr`, which is your IP by default, and every endpoint requires a token. For private use, make the NLB internal. An NLB can't have AWS WAF; for WAF, put CloudFront or an ALB in front.
+15. **The MCP session secret is readable in Konnect.** `config.server.session.client.secrets` isn't a write-only field, so it can be read back through the Konnect API. Use a Konnect vault reference in production.
+16. **The data plane certificate is self-signed, for 3 years.** Plan rotation: register a new certificate alongside the old one, update the secret, force a new ECS deployment, then remove the old certificate.
+17. **Local secrets.** `$WORKDIR` holds the data plane key, the client secret and `env.sh`. It's outside the repo and `chmod 700`, but it's still a folder on a laptop. Delete it after the event (see [teardown](teardown.md)).
+18. **Use a System Account Token for automation.** The guide uses a Personal Access Token. For CI, or for a shared event laptop, use a Konnect System Account Token with access to just this AI Gateway and auth server.
 
 ## Missing or incomplete content
 
-11. **`client_1.py` doesn't send a token.** Since `/a2a` needs a Kong Identity token, the second agent in Step 3 is rejected as written. It also uses the sample domain `kong-dp.kong-demo.com` over `http://`. Update it to read the domain and a token from the environment, then test it.
-12. **Architecture pieces with no deployment steps:** LLM Gateway → Bedrock (AI Proxy), Bedrock Guardrails (AI AWS Guardrails plugin), MemoryDB (semantic cache, routing and guards), Secrets Manager (vault), and Kong metrics to CloudWatch.
-13. **Two different agents.** `code/a2a/server_1.py` (deployed to AgentCore) adds header-logging and A2A-version-normalizing middleware that the inline code in Step 3 doesn't have. Its first line also prints the SDK version, which is debugging output.
-14. **Step 3 still starts with `deck gateway reset -f`.** Steps 4 and 5 add to the configuration with `deck gateway apply`, but re-running Step 3 deletes their routes and plugins until you re-apply them.
-15. **Kong doesn't trust `httpbin.konghq.com`'s certificate chain.** From a data plane that verifies upstream TLS, calls to it fail with `unable to get local issuer certificate`, while `curl` in the same cluster succeeds. Step 4 uses an in-cluster backend instead. The likely cause is Kong's CA bundle lacking the newer Let's Encrypt roots (`Root YE`, `ISRG Root X2`). Worth confirming with the Kong Gateway team, since real upstreams can use the same chain.
+19. **Not deployed:**
+    - a second model provider with failover
+    - semantic caching
+    - proxying an AgentCore Gateway MCP server (`upstream-server` with SigV4)
+    - RFC 9728 OAuth metadata for MCP clients
+
+    Each is described in the relevant step's **Go further** section.
+20. **Docker Hub pull limits.** The Kong and echo API images come from Docker Hub, which rate-limits anonymous pulls per IP. All tasks pull through one NAT gateway address. For an event, mirror both images to Amazon ECR, or add Docker Hub credentials to the task definition.
+21. **The AgentCore teardown** (`agentcore remove all`, then `deploy`) hasn't been re-run with the single-runtime project.
 
 ## Commands that may trip readers up
 
-16. [docs/teardown.md](teardown.md) was run once, in November 2026, and its fixes are included. Run it section by section and check each result.
-17. The Python setup uses `--python 3.13`, while `agentcore.json` sets `"runtimeVersion": "PYTHON_3_14"`.
-18. **decK wrappers.** Some company setups wrap `deck` and refuse `--konnect-token`, taking the token from a pinned profile instead. If so, drop the flag and point the profile at the Konnect organization that holds `kong-aws`.
+22. **Python version.** The Python setup in [code/a2a/python-a2a-sdk-install.md](../code/a2a/python-a2a-sdk-install.md) uses Python 3.13, while `agentcore.json` sets `"runtimeVersion": "PYTHON_3_14"`.
+23. **kongctl outside the US region.** kongctl defaults to `https://us.api.konghq.com`. Organizations in another region need `--base-url` or a profile setting.
+24. **Company `kongctl` wrappers or profiles** may override `KONGCTL_DEFAULT_KONNECT_PAT`. Check with `kongctl get ai-gateways` before Step 2.
 
-## Accuracy and housekeeping
+## Resolved by the move to AI Gateway 2.x on Fargate
 
-19. **Version drift:** the DataPlane uses `kong/kong-gateway:3.14.0.3`, but the sample response in Step 2 shows `Server: kong/3.14.0.0-enterprise-edition`.
-20. **Typos:** "learn mode", "avaiable", "polcies", "existsing", "Speach", "the the", "At the sames".
-21. The scratch notes in the Step 3 appendix should be removed or turned into real content.
-22. `.DS_Store` files are tracked in `images/`. Remove them and add a `.gitignore`.
+For reference, these issues from the 3.14 version no longer apply:
+
+| Before | Now |
+|---|---|
+| Kong couldn't sign requests to AgentCore with IAM, so a second, JWT-authorized runtime was needed | Kong signs with SigV4 using the task role; one IAM-only runtime |
+| `/a2a` was open at the gateway between Steps 3 and 5 | Identity is set up in Step 3, before anything is published |
+| `/mcp` had no authentication | It requires a Kong Identity token |
+| The client secret was stored in a plugin config | The auth strategy validates JWTs with Kong Identity's public keys; no client secret on the gateway |
+| `deck gateway reset -f` in Step 3 deleted later steps' configuration | `kongctl apply` only creates and updates, within one namespace |
+| The IAM policy was broad and unused | The task role is scoped to this account and region, and used by Steps 4 and 6 |
+| TLS 1.2 policy, and plain HTTP on port 80 | TLS 1.3 policy; no port 80 listener |
+| `client_1.py` sent no token and hard-coded a domain | It gets a token and reads the domain from the environment |
+| No LLM Gateway, Guardrails or Secrets Manager steps | Step 6 (Bedrock, Guardrails, token limits); Step 2 uses Secrets Manager |
+| Kong metrics to CloudWatch were in the architecture but not deployed | Step 7: OpenTelemetry → ADOT → X-Ray traces, CloudWatch metrics and a dashboard |
+| Single data plane pod; NLB zones without a pod dropped connections | Two tasks across two AZs, with cross-zone load balancing |
+| `.DS_Store` files tracked in `images/` | Removed, and a `.gitignore` added |

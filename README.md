@@ -1,6 +1,16 @@
-# Kong AI Gateway on AWS: LLM, MCP and Agent (A2A) Gateways with Amazon EKS and Bedrock AgentCore
+# Kong AI Gateway on AWS: LLM, MCP and Agent (A2A) Gateways with Amazon ECS, Bedrock and AgentCore
 
-You're probably already building GenAI on AWS with Bedrock models, AgentCore-hosted agents and IAM. As more teams and agents come online, every model call, tool call and agent-to-agent call needs the same things: authentication, limits, logging and one place to change policy. This guide deploys **Kong AI Gateway** inside your AWS account, on Amazon EKS behind a Network Load Balancer with an ACM certificate, as that shared front door. Kong's data plane sits in your VPC and uses an IAM role to call AWS services. Kong Konnect manages its configuration. The result adds a consistent policy and visibility layer on top of the AWS services you already use, and doesn't replace any of them.
+You're probably already building GenAI on AWS with Bedrock models, AgentCore-hosted agents and IAM. As more teams and agents come online, every model call, tool call and agent-to-agent call needs the same things: to know who's calling, limits, logging and one place to change policy.
+
+This guide deploys **Kong AI Gateway 2.4** inside your AWS account as that shared front door. It runs on **Amazon ECS with AWS Fargate**, behind a Network Load Balancer with an ACM certificate. Kong calls Bedrock and AgentCore with an **IAM task role**, so no app or agent ever holds AWS credentials. **Kong Konnect** manages the configuration, declared in **kongctl** files. Kong adds a consistent identity, policy and visibility layer on top of the AWS services you already use, and replaces none of them.
+
+> **Coming from the earlier version of this guide?** It used Kong Gateway 3.14's AI plugins on Amazon EKS. This version uses the dedicated Kong AI Gateway 2.x runtime (`kong/kong-ai-gateway`), and changes four things:
+> - It runs on Fargate instead of EKS, so there's no cluster to run.
+> - Its configuration is kongctl files instead of decK.
+> - Kong signs calls to AgentCore with SigV4, so the agent keeps IAM-only auth.
+> - It adds an LLM Gateway step with Bedrock Guardrails.
+>
+> The 3.14 version is in this repo's history, at commit `e5c8542`.
 
 ## Contents
 
@@ -10,11 +20,6 @@ You're probably already building GenAI on AWS with Bedrock models, AgentCore-hos
 4. [Who this is for](#who-this-is-for)
 5. [Prerequisites](#prerequisites)
 6. [Steps](#steps)
-   - [Step 1: Build the AWS foundation](#step-1-build-the-aws-foundation)
-   - [Step 2: Run Kong's data plane on EKS, managed from Konnect](#step-2-run-kongs-data-plane-on-eks-managed-from-konnect)
-   - [Step 3: Put an AgentCore agent behind Kong's Agent (A2A) Gateway](#step-3-put-an-agentcore-agent-behind-kongs-agent-a2a-gateway)
-   - [Step 4: Turn a REST API into MCP tools with Kong's MCP Gateway](#step-4-turn-a-rest-api-into-mcp-tools-with-kongs-mcp-gateway)
-   - [Step 5: Protect the A2A route with Kong Identity](#step-5-protect-the-a2a-route-with-kong-identity)
 7. [Test and demo](#test-and-demo)
 8. [Clean up](#clean-up)
 9. [Repo layout](#repo-layout)
@@ -22,243 +27,287 @@ You're probably already building GenAI on AWS with Bedrock models, AgentCore-hos
 
 ## Why Kong, if I already have AWS?
 
-It's a fair question. AWS already gives you models (Bedrock), safety filters (Guardrails), an agent runtime and tool gateway (AgentCore), identity (IAM, Cognito), API management (API Gateway), edge protection (WAF), logs and metrics (CloudWatch) and secrets (Secrets Manager). Kong doesn't replace any of these.
+It's a fair question. AWS already gives you:
 
-Kong becomes useful once you have **more than one kind of AI traffic, more than one team, or more than one provider**. Then you want one place to apply the same identity, limits and logging to LLM calls, MCP tool calls and agent-to-agent calls, whether they go to Bedrock or somewhere else. Kong runs inside your VPC as that layer and calls AWS services with an IAM role you control.
+- models (Bedrock) and safety filters (Guardrails)
+- an agent runtime and a tool gateway (AgentCore)
+- identity (IAM, Cognito) and API management (API Gateway)
+- edge protection (WAF), logs and metrics (CloudWatch) and secrets (Secrets Manager)
+
+Kong doesn't replace any of these.
+
+Kong becomes useful once you have **more than one kind of AI traffic, more than one team, or more than one provider**. Then you want one place to apply the same identity, limits and logging to LLM calls, MCP tool calls and agent-to-agent calls, whether they go to Bedrock or somewhere else.
 
 | AWS service you already use | What Kong adds on top |
 |---|---|
-| **Amazon Bedrock** | One OpenAI-compatible or provider-native endpoint across Bedrock and non-AWS providers. Per-team routing, fallback and load balancing between models. |
-| **Bedrock Guardrails** | Applies your existing guardrail at the gateway with Kong's AI AWS Guardrails plugin, so the same guardrail covers traffic to non-Bedrock models too. |
-| **Bedrock AgentCore** | A single A2A front door for agents on AgentCore *and* outside it. Callers present one OAuth2 token from Kong Identity, which Kong checks at the gateway and AgentCore checks again (Steps 3 and 5). No caller holds AWS credentials. |
-| **IAM / Pod Identity** | Kong gets AWS access only through an IAM role you scope and audit. Consumer-level identity (API keys, OAuth2, OIDC) applies on top for the humans and agents calling Kong. |
-| **API Gateway / WAF** | AI-aware policies on top of request-based throttling: limits counted in **tokens or dollars** per consumer or group, and prompt-level guards. |
-| **CloudWatch** | AI-specific metrics (tokens, cost, model, latency per consumer) for LLM, MCP and A2A traffic, plus OpenTelemetry export. |
-| **MemoryDB / ElastiCache** | Used as Kong's Redis backend for semantic caching, semantic routing and shared rate-limit counters. |
+| **Amazon Bedrock** | One OpenAI-compatible endpoint across Bedrock and non-AWS providers. Per-team routing, fallback and load balancing between models. No app needs Bedrock permissions (Step 6). |
+| **Bedrock Guardrails** | Your existing guardrail, applied at the gateway to every prompt and response, for every app, with no code changes. It covers non-Bedrock models on the same gateway too (Step 6). |
+| **Bedrock AgentCore** | One A2A front door for agents on AgentCore *and* outside it. Callers show a Kong Identity token. Kong checks it, then signs the call with SigV4, so AgentCore keeps IAM-only auth (Step 4). |
+| **IAM** | Kong gets AWS access only through an ECS task role you scope and audit. Consumer-level identity (OAuth2, OIDC, API keys) applies on top for the humans and agents calling Kong (Step 3). |
+| **API Gateway / WAF** | AI-aware policies on top of request throttling: limits counted in **tokens or dollars** per consumer or group, and prompt-level guards. |
+| **CloudWatch / X-Ray** | AI-specific analytics (tokens, cost, model, latency per consumer) for LLM, MCP and A2A traffic in Konnect. Also as OpenTelemetry GenAI traces in X-Ray and metrics in CloudWatch, next to the rest of your AWS telemetry (Step 7). |
 
 The full, even-handed comparison, including when you **don't** need Kong, is in [docs/why-kong-on-aws.md](docs/why-kong-on-aws.md).
 
-![Side-by-side diagram: an AWS-only GenAI stack where each app integrates separately with Bedrock, AgentCore and tools, versus the same AWS services with a Kong data plane on EKS in front](images/architecture/10-aws-only-vs-aws-plus-kong.svg)
+![Side-by-side diagram: an AWS-only GenAI stack where each app integrates separately with Bedrock, AgentCore and tools, versus the same AWS services with a Kong AI Gateway data plane on ECS Fargate in front](images/architecture/10-aws-only-vs-aws-plus-kong.svg)
 *Left: each app wires itself to each AWS service. Right: the same AWS services, with Kong in front applying shared policy.*
 
 ## Architecture
 
-![Reference architecture: agents reach an AWS NLB with an ACM certificate; Route 53 provides DNS; the NLB forwards to the Kong AI Gateway data plane running in EKS pods inside the cluster VPC; Kong calls Amazon Bedrock, SageMaker AI, external model providers, MemoryDB for Redis, Bedrock AgentCore agents and MCP servers, external services, and an agent in an E2B sandbox; AWS Secrets Manager supplies secrets; the Konnect control plane manages the data plane](images/architecture/01-reference-architecture.png)
-*The reference architecture.*
+![Reference architecture: apps and agents call an NLB with a Kong Identity token; Route 53 and ACM provide the name and TLS; Kong AI Gateway 2.4 runs as two ECS Fargate tasks in private subnets across two AZs with an echo-api sidecar; the task role signs calls to Amazon Bedrock, Bedrock Guardrails and Bedrock AgentCore Runtime; Secrets Manager supplies the data plane certificate; Konnect hosts the AI Gateway control plane, Kong Identity and analytics](images/architecture/01-reference-architecture.svg)
+*The reference architecture this guide deploys.*
 
-Kong is split into two halves. The **control plane** (Kong Konnect, run by Kong) is where routes and policies are defined. The **data plane** (Kong Gateway pods on your EKS cluster) is where traffic actually flows. The data plane connects out to Konnect to fetch configuration and send telemetry. Your prompts, responses and agent messages stay on the data plane in your VPC.
+Kong is split into two halves:
+
+- The **control plane** is a **Konnect AI Gateway**, run by Kong. It's where you declare models, agents, MCP servers, auth strategies and policies.
+- The **data plane** is the `kong/kong-ai-gateway` container, running as Fargate tasks in your VPC. It's where traffic flows.
+
+The data plane connects out to Konnect to fetch configuration and send telemetry. Your prompts, responses, tool calls and agent messages stay in your VPC.
 
 ### Follow one request through the system
 
-This is the path an A2A call takes once you've finished Step 3. LLM and MCP calls follow the same path and differ only in the plugin and the upstream service.
+This is the path an A2A call takes once you've finished Step 4. LLM and MCP calls follow the same path and differ only in the entity and the upstream.
 
-![Life of a request: client, Route 53, NLB with ACM TLS, Kong data plane on EKS running route matching and plugins, Pod Identity IAM role, AgentCore or Bedrock, response back, with Konnect receiving telemetry and CloudWatch receiving AgentCore logs](images/architecture/11-life-of-a-request.svg)
+![Life of a request: client, Route 53, NLB with ACM TLS, Kong AI Gateway task on Fargate checking the token and running policies, SigV4 with the ECS task role, AgentCore or Bedrock, response back, with Konnect receiving telemetry and CloudWatch receiving AgentCore logs](images/architecture/11-life-of-a-request.svg)
 *One request, end to end.*
 
-1. **The client resolves the name.** An app or agent calls `https://kong-dp.<your domain>/a2a`. Route 53 answers with the NLB's address (alias record from Step 2).
-2. **The NLB terminates TLS.** The Network Load Balancer presents your ACM wildcard certificate on port 443 (Step 1) and forwards plain HTTP to the Kong pods on port 8000.
-3. **Kong matches a route and runs plugins.** The data plane on EKS matches `/a2a` to the `a2a-route` and runs its plugins: OpenID Connect checks the caller's Kong Identity token (Step 5), then the AI A2A Proxy logs the A2A call. AI rate limiting and Guardrails plugins would run at this point too.
-4. **Kong forwards the call to AWS.** For AgentCore, Kong passes the caller's token through, and the runtime's JWT authorizer validates it again (Step 3). For AWS APIs that need IAM, such as Bedrock models in the LLM Gateway, Kong's pod uses the IAM role attached through EKS Pod Identity (Step 2), with no static AWS keys.
-5. **The AWS service does the work.** AgentCore runs the agent (Step 3). For LLM traffic it would be Bedrock, optionally with Bedrock Guardrails checking the prompt and response.
-6. **The response comes back the same way,** through Kong and the NLB to the client.
-7. **Everyone gets the logs they need.** Kong sends analytics to Konnect, and can also export OpenTelemetry. AgentCore writes its own logs to CloudWatch (you'll tail them in Step 3). The reference architecture also streams Kong metrics to CloudWatch, but this guide doesn't configure that yet.
+1. **The client gets a token and calls the gateway.** An app or agent gets a 15-minute token from Kong Identity (Step 3), then calls `https://kong-dp.<your domain>/a2a`. Route 53 answers with the NLB's address.
+2. **The NLB terminates TLS** with your ACM certificate (TLS 1.3 policy) and forwards to a Kong task in a private subnet.
+3. **Kong checks the caller.** The `kong-identity` auth strategy validates the token and maps it to an AI Consumer. A missing or bad token gets `401` here, and nothing reaches AWS.
+4. **Kong runs the entity's policies and signs the upstream call.** For `/a2a` that's the AI Agent, which signs the call to AgentCore with **SigV4 using the ECS task role**. For `/llm/v1` it's the AI Model, which runs the Bedrock Guardrail and the token limit, then signs the call to Bedrock the same way.
+5. **The AWS service does the work.** AgentCore runs the agent, which accepts only IAM-signed calls. Bedrock runs the model.
+6. **The response comes back the same way**, through Kong and the NLB.
+7. **Everyone gets the logs they need.** Kong sends analytics to Konnect, and AgentCore and Kong write logs to CloudWatch.
 
-Deeper dives on each flow:
-- [Kong AI Gateway and Amazon Bedrock AgentCore](docs/concepts/kong-ai-gateway-and-agentcore.md): how AgentCore and Kong split responsibilities.
-- [The LLM/GenAI flow](docs/concepts/llm-gateway-flow.md): agent → Kong LLM Gateway → Bedrock, OpenAI, Anthropic.
-- [All flows together](docs/concepts/all-flows.md): LLM, MCP and A2A traffic through one data plane.
+Deeper dives:
+- [All three flows, one gateway](docs/concepts/all-flows.md): LLM, MCP and A2A on one data plane, with one identity.
+- [Kong AI Gateway and Amazon Bedrock AgentCore](docs/concepts/kong-ai-gateway-and-agentcore.md): who does what, and why SigV4.
+- [The LLM Gateway flow](docs/concepts/llm-gateway-flow.md): one model call, step by step.
 - [Solution overview](docs/solution-overview.md): summary, features, use cases and architecture steps.
 
 ## What you'll build
 
-When you finish Steps 1–5 you'll have:
+When you finish Steps 1 to 6 (and the optional Step 7) you'll have:
 
-- An **EKS cluster** with the AWS Load Balancer Controller and EKS Pod Identity.
-- A **public HTTPS endpoint**, `kong-dp.<your domain>`, served by an NLB with an **ACM** certificate and a **Route 53** alias.
-- A **Kong data plane** on EKS, connected to a **Konnect control plane** named `kong-aws`, with AWS access through an **IAM role** rather than keys.
-- A **Kong Identity** OAuth2 authorization server and client, issuing short-lived client-credentials tokens (Step 3).
-- An **A2A agent running on Bedrock AgentCore** with JWT inbound auth, reachable through Kong at `/a2a` with a Kong Identity token and no AWS credentials (Step 3).
-- An **MCP server on Kong** at `/mcp`, turning a REST API into two MCP tools that any MCP client can list and call (Step 4).
-- **Token checks at the gateway**: Kong rejects `/a2a` calls without a valid token before they reach AWS (Step 5).
+- A **VPC** with public and private subnets in two Availability Zones, an **ECS cluster** and a wildcard **ACM certificate**, from one CloudFormation stack.
+- **Kong AI Gateway 2.4.1** running as two **Fargate tasks**, connected to a **Konnect AI Gateway** named `kong-aws`, with:
+  - an **IAM task role** as its only AWS identity
+  - its data plane certificate in **Secrets Manager**
+  - a public HTTPS endpoint, `kong-dp.<your domain>`
+- **Kong Identity** issuing short-lived client-credentials tokens, and an auth strategy that makes every endpoint require one (Step 3).
+- An **A2A agent on Bedrock AgentCore**, with IAM-only inbound auth, reachable through Kong at `/a2a` with a token (Step 4).
+- An **MCP server** at `/mcp` that turns a REST API into two MCP tools (Step 5).
+- An **OpenAI-compatible LLM endpoint** at `/llm/v1`, backed by a Bedrock model, with a **Bedrock Guardrail** and a **token rate limit** (Step 6).
+- Optionally, Kong's **GenAI traces in AWS X-Ray** and **token, latency, A2A and MCP metrics in CloudWatch**, with a ready-made dashboard, through an ADOT collector sidecar (Step 7).
 
-Steps 4 and 5 add to Kong's configuration without removing what came before, so all three routes work together at the end.
+All Kong configuration lives in seven kongctl files under [`config/kongctl/`](config/kongctl/). Each step adds to it without removing anything.
 
-> **What this guide does *not* configure yet.** The architecture includes the LLM Gateway to Bedrock, Bedrock Guardrails, MemoryDB for semantic caching, Secrets Manager for credentials and CloudWatch for Kong metrics. The IAM policy in Step 2 already grants the Bedrock, Guardrails and Secrets Manager permissions. This guide has **no deployment steps** for these pieces yet.
-
-- Run [Clean up](#clean-up) when you're done.
+**Cost while it runs.** The main ongoing costs are the NAT gateway, the NLB, two small Fargate tasks (1 vCPU, 2 GB) and the AgentCore runtime when it's invoked, plus Bedrock tokens for what you send. Run [Clean up](#clean-up) when you're done.
 
 ## Who this is for
 
-You don't need deep Kubernetes knowledge. Every Kubernetes command is copy-paste, and the step docs explain what each one does. You do need to be comfortable running AWS CLI commands in a terminal.
+You don't need container or Kubernetes expertise. Every command is copy-paste, and the step docs explain what each one does. You do need to be comfortable running AWS CLI commands in a terminal.
 
 | You are… | Read this first | Then |
 |---|---|---|
-| **Cloud architect** | [Why Kong on AWS](docs/why-kong-on-aws.md), [Architecture](#architecture) | [docs/concepts/](docs/concepts/) for the LLM, MCP and A2A flows |
-| **Security lead** | Step 2's IAM policy and Pod Identity section, [Step 5](5-kong-identity-oauth2.md) (OAuth2 tokens and introspection) | The "who owns what" table in [docs/why-kong-on-aws.md](docs/why-kong-on-aws.md#who-owns-what) |
-| **FinOps / IT lead** | [What you'll build](#what-youll-build) (cost estimate), [Why Kong on AWS](docs/why-kong-on-aws.md#where-the-gaps-show-up-in-practice) (token and cost budgets) | [Clean up](#clean-up) |
-| **Platform engineer** | [Prerequisites](#prerequisites), then Steps 1–5 in order | [docs/troubleshooting.md](docs/troubleshooting.md) |
+| **Cloud architect** | [Why Kong on AWS](docs/why-kong-on-aws.md), [Architecture](#architecture) | [docs/concepts/](docs/concepts/) |
+| **Security lead** | [Step 2's task role](2-ai-gateway-on-fargate.md#what-it-does-in-plain-english), [Step 3](3-kong-identity.md) and [Step 4's auth table](4-a2a-agentcore.md#how-the-two-sides-authenticate) | [Known issues: security](docs/known-issues.md#security-and-privacy) |
+| **FinOps / IT lead** | [What you'll build](#what-youll-build) (cost), [Step 6's token limit](6-llm-gateway-bedrock.md#see-the-token-limit) | [Clean up](#clean-up) |
+| **Platform engineer** | [Prerequisites](#prerequisites), then Steps 1 to 7 in order | [docs/troubleshooting.md](docs/troubleshooting.md) |
+| **Presenting at an event** | [docs/demo.md](docs/demo.md) | [Known issues: verify on the first live run](docs/known-issues.md#verify-on-the-first-live-run) |
 
-Terms like MCP, A2A, data plane and AgentCore are defined in the [glossary](docs/glossary.md).
+Terms like MCP, A2A, data plane, task role and SigV4 are defined in the [glossary](docs/glossary.md).
 
 ## Prerequisites
 
 ### Accounts
 
-- **AWS account** with permission to create EKS clusters, IAM policies and roles, Route 53 domains and records, ACM certificates, CloudFormation stacks and Bedrock AgentCore runtimes, all in `us-west-2` (Route 53 Domains uses `us-east-1`). The AgentCore CLI deploys with CDK and bootstraps it in the account on first use.
-- **Kong Konnect account.** If you don't have one, start a [free 30-day trial of Kong Konnect on the AWS Marketplace](https://aws.amazon.com/marketplace/pp/prodview-77nhc3l2cn5im). You'll create a **Personal Access Token** in Step 2. The guide uses the Konnect **US** region (`us.api.konghq.com`).
-- **Bedrock AgentCore** available in `us-west-2` for your account (Step 3).
+- **AWS account** with permission to create VPCs, ECS clusters, IAM roles, CloudFormation stacks, Route 53 records, ACM certificates, Secrets Manager secrets, Bedrock guardrails and Bedrock AgentCore runtimes in `us-west-2`. Route 53 Domains uses `us-east-1`. The AgentCore CLI deploys with CDK and bootstraps it on first use.
+- **Kong Konnect account.** Subscribe to [Kong Konnect on the AWS Marketplace](https://aws.amazon.com/marketplace/pp/prodview-77nhc3l2cn5im). You'll create a **Personal Access Token** in Step 2. The guide uses the Konnect **US** region.
+- **Amazon Bedrock** model access in `us-west-2`. The guide uses Amazon Nova Lite, which needs no extra sign-up.
 
 ### Tools
 
-These are the command-line tools the steps use. Install each one from its own install page (linked below). Running each tool's version command is a quick way to confirm it's on your `PATH`.
-
 | Tool | What it's for in this guide | Used in |
 |---|---|---|
-| [Kong decK](https://developer.konghq.com/deck/) | Pushes declarative Kong configuration (routes, plugins) to Konnect. Steps 4 and 5 need a version with `deck gateway apply` (tested with 1.70) | Steps 3–5 |
-| [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/cli-chap-getting-started.html) | Creates IAM policies, Route 53 records, ACM certificates; inspects the NLB and AgentCore | Steps 1–3 |
-| [eksctl](https://github.com/eksctl-io/eksctl) | Creates the EKS cluster, add-ons and Pod Identity associations | Steps 1–2 |
-| [kubectl](https://kubernetes.io/docs/tasks/tools/#kubectl) | Applies the Kong Operator resources and checks pods. Use a version within one minor version of the cluster (1.34 to 1.36 for EKS 1.35) | Steps 2, 4, 5 |
-| [helm](https://helm.sh/docs/intro/install/) | Installs the AWS Load Balancer Controller and the Kong Operator | Steps 1–2 |
-| [k9s](https://k9scli.io/) | Optional terminal UI for watching pods | Any |
-| [curl](https://curl.se/) | Calls Konnect APIs and tests the gateway. 7.82 or newer, for `--json` | All |
-| [jq](https://jqlang.org/) | Extracts values (ARNs, IDs, URLs) from JSON output | All |
-| [jwt-cli](https://github.com/mike-engel/jwt-cli) | Decodes access tokens | Steps 3, 5 |
-| [wget](https://www.gnu.org/software/wget/) | General-purpose downloads | — |
-| Python + [uv](https://docs.astral.sh/uv/) + A2A SDK | Runs the sample agents | Step 3 ([setup](code/a2a/python-a2a-sdk-install.md)) |
-| npm + [AgentCore CLI](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/agentcore-get-started-cli.html) | Creates and deploys the AgentCore agent (tested with 1.1.0) | Step 3 |
-| [awscurl](https://pypi.org/project/awscurl/) | Sends SigV4-signed requests straight to AgentCore | Step 3 |
+| [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/cli-chap-getting-started.html) | CloudFormation, Route 53, Secrets Manager, Bedrock, AgentCore | All steps |
+| [kongctl](https://developer.konghq.com/kongctl/) **1.33+** | Declares the AI Gateway, Kong Identity, agent, MCP server, model and policies in Konnect | Steps 2–6 |
+| [curl](https://curl.se/) 7.82+ | Calls the gateway (`--json`) | All |
+| [jq](https://jqlang.org/) | Extracts values from JSON output | All |
+| [openssl](https://www.openssl.org/) | Generates the data plane certificate | Step 2 |
+| [jwt-cli](https://github.com/mike-engel/jwt-cli) | Decodes access tokens (optional) | Steps 3, demo |
+| Python + [uv](https://docs.astral.sh/uv/) | Runs the sample agents ([setup](code/a2a/python-a2a-sdk-install.md)) | Steps 4, 6 |
+| npm + [AgentCore CLI](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/agentcore-get-started-cli.html) | Creates and deploys the AgentCore agent (tested with 1.1.0) | Step 4 |
+| [awscurl](https://pypi.org/project/awscurl/) | Sends SigV4-signed requests straight to AgentCore | Step 4 |
+
+No `kubectl`, `eksctl`, `helm` or decK needed.
 
 ## Steps
 
-Each step below gives the **why**, a plain-English summary and a **Verify** check. To run a step, open its **full doc**: it has every command in order, with expected output, optional checks and background.
+Each step below gives the **why**, a plain-English summary and a **Verify** check. To run a step, open its **full doc**: it has every command in order, with expected output and background.
 
-Run everything in **one terminal session**. Later steps reuse variables exported earlier (`AWS_DOMAIN`, `CERTIFICATE_ARN`, `HOSTED_ZONE_ID`, `PAT`, `ISSUER_URL`, `CLIENT_ID`, `CLIENT_SECRET`, `JWT_URL`).
-
-> **Placeholders.** Replace `<YOUR_AWS_ACCOUNT_ID>`, `<YOUR_AWS_ACCOUNT>`, `<YOUR_PAT>`, `<YOUR_CLIENT_ID>`, `<YOUR_CLIENT_SECRET>` and the Route 53 contact fields with your own values. The commands also hard-code the names `kong314`, `us-west-2` and `kong-aws-ai-guidance.com`. Keep them, or change them consistently everywhere.
+Run everything from the root of this repo, in **one terminal session**. From Step 3 on, your variables are saved to `$WORKDIR/env.sh`, so a new terminal can `source` it.
 
 ### Step 1: Build the AWS foundation
 
-**Full doc:** [1-eks-cluster.md](1-eks-cluster.md)
+**Full doc:** [1-aws-foundation.md](1-aws-foundation.md)
 
-**Why this step.** Kong will run inside your own AWS account, on EKS, so AI traffic stays on infrastructure you control and IAM governs it. Before any Kong component exists, you need a cluster, a way to get a load balancer and a trusted HTTPS name.
+**Why.** Kong runs in your own AWS account, so AI traffic stays on infrastructure you control and IAM governs it.
 
-**What it does.** Creates an EKS cluster with the Pod Identity add-on, installs the AWS Load Balancer Controller (so Kubernetes can create an NLB), registers a domain in Route 53 and issues a wildcard ACM certificate validated through DNS.
+**What it does.** Registers or reuses a Route 53 domain, then deploys one CloudFormation stack:
 
-**Verify.** The certificate status check at the end of the full doc prints `ISSUED`.
+- a VPC with public and private subnets in two AZs, and a NAT gateway
+- an ECS cluster
+- a wildcard ACM certificate, validated through Route 53 automatically
 
-**Common problems.** The certificate stays `PENDING_VALIDATION` (domain registration not finished, the domain isn't delegated to the hosted zone, or the CNAME is in the wrong zone). An IAM policy name already exists in a shared account. See [Step 1 troubleshooting](docs/troubleshooting.md#step-1-eks-and-networking).
+**Verify.** The certificate is `ISSUED` and the cluster is `ACTIVE`.
 
-### Step 2: Run Kong's data plane on EKS, managed from Konnect
+### Step 2: Run Kong AI Gateway on Fargate, managed from Konnect
 
-**Full doc:** [2-kong-konnect-data-plane.md](2-kong-konnect-data-plane.md)
+**Full doc:** [2-ai-gateway-on-fargate.md](2-ai-gateway-on-fargate.md)
 
-**Why this step.** This is where Kong and AWS meet. The Kong data plane runs as pods in your cluster and gets AWS permissions only through an IAM role bound with EKS Pod Identity. Konnect is where you'll define routes and policies. It manages the data plane but never sits in the request path.
+**Why.** This is where Kong and AWS meet. The data plane runs as Fargate tasks with an IAM task role, its only AWS identity. Konnect manages it, but never sits in the request path.
 
-**What it does.** Creates the `bedrock-policy` IAM policy and binds it to Kong's service account, installs the Kong Operator, uses it to create the `kong-aws` control plane in Konnect and the `kong-aws-dp` data plane in EKS behind an internet-facing NLB with your ACM certificate, then points `kong-dp.<your domain>` at the NLB.
+**What it does.**
 
-**Verify.** A request to `https://kong-dp.<your domain>` returns a `404 Not Found` with `"no Route matched with those values"` and a `Server: kong/...` header is **success**. DNS, the NLB, TLS and the Kong pod all work. There are no routes yet.
+- Creates the `kong-aws` AI Gateway in Konnect with kongctl, and registers a data plane certificate whose key goes to Secrets Manager.
+- Deploys a second stack with two Kong tasks across two AZs, the task role, an NLB (TLS 1.3) and the `kong-dp.<your domain>` record.
 
-**Common problems.** The data plane never becomes Ready (check the operator and data plane logs; the full doc has the commands). `DATA_PLANE_LB` is empty because the NLB is still provisioning. HTTPS fails because `CERTIFICATE_ARN` wasn't set. Your machine can't resolve the new name yet, or the NLB returns an empty reply while its targets warm up. See [Step 2 troubleshooting](docs/troubleshooting.md#step-2-kong-konnect-data-plane).
+**Verify.** Konnect lists two connected nodes, and `curl https://kong-dp.<your domain>` returns Kong's `404` "no Route matched".
 
-### Step 3: Put an AgentCore agent behind Kong's Agent (A2A) Gateway
+### Step 3: One token issuer for every agent, with Kong Identity
 
-**Full doc:** [3-a2a-agent-gateway-agentcore.md](3-a2a-agent-gateway-agentcore.md)
+**Full doc:** [3-kong-identity.md](3-kong-identity.md)
 
-**Why this step.** AgentCore runs your agents. Kong gives other agents (inside AWS or not) one plain HTTPS A2A endpoint with consistent policy and logging. An AgentCore runtime accepts either IAM (SigV4) signatures or JWT bearer tokens, and Kong's AI A2A Proxy plugin can't sign with IAM, so the runtime is set to trust tokens from Kong Identity. Callers never hold AWS credentials.
+**Why.** Agents calling models, tools and other agents need short-lived tokens that the gateway checks, so every caller is known and limited. This guide sets up identity *before* publishing anything, so no endpoint is ever open.
 
-**What it does.** Runs a hello-world A2A agent locally and deploys it to AgentCore (checked with SigV4 `awscurl`). Creates a Kong Identity authorization server and client, adds a second AgentCore runtime that accepts their tokens, then publishes it through Kong at `/a2a` using the AI A2A Proxy plugin.
+**What it does.** Declares a Kong Identity authorization server, scope, claim and client in kongctl, and gets a token the way an agent would. Then it adds an `openid-connect` **auth strategy** that validates those tokens, and maps the client to an AI Consumer.
 
-> **Before you run it:** this step starts from a clean slate: `deck gateway reset ... -f` deletes any existing Kong configuration on `kong-aws` before syncing.
+**Verify.** A decoded token shows your issuer, the `kong-aws-ai-gateway` audience and your client ID, and Konnect lists the `kong-identity` strategy.
 
-**Verify.** A request to `https://kong-dp.<your domain>/a2a` with a Kong Identity token returns an artifact whose text is `that's the response`. Without a token, AgentCore answers `Missing Authentication Token`.
+### Step 4: Put an AgentCore agent behind Kong's Agent (A2A) Gateway
 
-**Common problems.** The deployed agent crashes because the CLI template pins an old `a2a-sdk`. AgentCore rejects the token as `Ineffectual` (the token lifetime is too short). `deck gateway sync` rejects an `auth:` block on `ai-a2a-proxy`. See [Step 3 troubleshooting](docs/troubleshooting.md#step-3-a2a-and-agentcore).
+**Full doc:** [4-a2a-agentcore.md](4-a2a-agentcore.md)
 
-### Step 4: Turn a REST API into MCP tools with Kong's MCP Gateway
+**Why.** AgentCore runs agents. Kong gives every other agent, inside AWS or not, one A2A endpoint with consistent identity, policy and analytics, without handing out AWS credentials.
 
-**Full doc:** [4-mcp-gateway.md](4-mcp-gateway.md)
+**What it does.** Runs a hello-world A2A agent locally, then deploys it to AgentCore with **default IAM inbound auth**. It then publishes the agent through Kong at `/a2a` as an **AI Agent** that requires a Kong Identity token and **signs the call with SigV4** using the task role.
 
-**Why this step.** Agents call tools over MCP. Routing those calls through Kong gives tool access the same authentication, limits and telemetry as model and agent traffic, instead of every agent holding credentials for every tool. Most teams already have REST APIs; Kong can expose them as MCP tools without anyone writing an MCP server.
+**Verify.** Without a token: `401` from Kong. With a token: the agent's `that's the response` artifact. A direct unsigned call to AgentCore: `Missing Authentication Token`.
 
-**What it does.** Runs a small echo API (go-httpbin) inside the cluster, then publishes an MCP server on Kong at `/mcp`. Kong's AI MCP Proxy plugin turns two REST endpoints into two MCP tools, `check-inventory` and `list-orders`. You then initialize a session, list the tools and call one, the way an agent would. The configuration is added with `deck gateway apply`, so Step 3's `/a2a` route keeps working.
+### Step 5: Turn a REST API into MCP tools with Kong's MCP Gateway
 
-**Verify.** Listing the tools returns `check-inventory` and `list-orders`, and calling `check-inventory` returns the echo of the REST request Kong made (`/anything/inventory?sku=KONG-123`).
+**Full doc:** [5-mcp-gateway.md](5-mcp-gateway.md)
 
-**Common problems.** Your decK doesn't have `deck gateway apply` (upgrade it). The tool call uses `sku` instead of `query_sku`. The MCP calls are rejected because of the session ID (re-run the initialize step). See [Step 4 troubleshooting](docs/troubleshooting.md#step-4-mcp-gateway).
+**Why.** Agents call tools over MCP. Routing those calls through Kong gives tool access the same identity, limits and analytics as model and agent traffic, with no MCP server to write.
 
-### Step 5: Protect the A2A route with Kong Identity
+**What it does.** Publishes an **AI MCP Server** (`conversion-listener`) at `/mcp` that turns two REST endpoints of the `echo-api` sidecar into the tools `check-inventory` and `list-orders`. Sessions are encrypted into the session ID, so any task can serve any call.
 
-**Full doc:** [5-kong-identity-oauth2.md](5-kong-identity-oauth2.md)
+**Verify.** `tools/list` returns both tools, `tools/call` returns the echoed REST request, and calls without a token get `401`.
 
-**Why this step.** After Step 3, AgentCore rejects calls without a valid token, but Kong still forwards every call to AWS. Machine-to-machine traffic (agents calling agents and tools) needs short-lived, scoped tokens that the gateway itself checks, so bad calls stop at the edge and every client can be identified and limited. Kong Identity is an OAuth2 authorization server built into Konnect. Amazon Cognito is the AWS-native alternative.
+### Step 6: Put Amazon Bedrock behind Kong's LLM Gateway, with Guardrails and token limits
 
-**What it does.** Walks through getting, decoding and introspecting a token from the Kong Identity client created in Step 3. Then it adds the OpenID Connect plugin (introspection mode) to Step 3's `a2a-route`, so Kong checks every token with Kong Identity before the call reaches AgentCore.
+**Full doc:** [6-llm-gateway-bedrock.md](6-llm-gateway-bedrock.md)
 
-**Verify.** A call to `/a2a` without a token, or with a bad one, returns `401 Unauthorized` from Kong (no `X-Kong-Upstream-Latency` header), and the same call with a fresh token returns the agent's `that's the response` artifact.
+**Why.** Model calls are most of the traffic. One OpenAI-compatible endpoint, signed with the task role, means no app needs Bedrock permissions. A guardrail and token limits applied at the gateway cover every app.
 
-**Common problems.** decK requires an explicit `cache_tokens_salt`. A data plane with global TLS verification rejects the plugin unless it sets `ssl_verify: true`, and silently keeps its old configuration. See [Step 5 troubleshooting](docs/troubleshooting.md#step-5-kong-identity).
+**What it does.**
+
+- Creates a Bedrock Guardrail (denied topic, prompt-attack filter, email masking).
+- Publishes a Bedrock model as the **AI Model** `bedrock-chat` at `/llm/v1`, with the `ai-aws-guardrails` and `ai-rate-limiting-advanced` policies.
+- Calls it with `curl` and the OpenAI Python SDK.
+
+**Verify.** A chat completion returns a Bedrock answer, an investment-advice prompt is blocked at the gateway, and repeated calls hit `429`.
+
+### Step 7 (optional): See Kong's AI traffic in AWS X-Ray and CloudWatch
+
+**Full doc:** [7-observability.md](7-observability.md)
+
+**Why.** Your operations team works in CloudWatch. This step puts Kong's AI telemetry next to the AgentCore, ECS and NLB data they already watch.
+
+**What it does.**
+
+- Re-deploys Step 2's stack with `EnableObservability=true`. That adds an **ADOT collector** sidecar, Kong request tracing, a narrowly scoped X-Ray and CloudWatch permission, and a **CloudWatch dashboard**.
+- Applies one global **OpenTelemetry AI Policy**, so every model, MCP and A2A call exports GenAI spans and metrics.
+
+**Verify.** X-Ray lists traces for `/llm/v1`, `/mcp` and `/a2a`. CloudWatch lists `gen_ai.*` and `kong.gen_ai.*` metrics in the `KongAIGateway` namespace, and the dashboard shows them.
 
 ## Test and demo
 
-Once Steps 1–5 are done, [`scripts/verify.sh`](scripts/verify.sh) checks the whole setup in one command: the gateway answers, `/a2a` rejects missing and bad tokens at Kong and accepts a valid one, and `/mcp` lists and calls its tools.
+After Step 6, [`scripts/verify.sh`](scripts/verify.sh) checks the whole setup in one command:
+
+- the gateway answers
+- all three endpoints reject calls without a token
+- the agent answers, and its card points at the gateway
+- the MCP tools list and run
+- Bedrock answers through Kong
+- the guardrail blocks
 
 ```bash
-export AWS_DOMAIN=<your domain> ISSUER_URL=<issuer URL> CLIENT_ID=<client ID> CLIENT_SECRET=<client secret>
+source $HOME/kong-aws-guide/env.sh
 ./scripts/verify.sh
 ```
 
-[docs/demo.md](docs/demo.md) explains each check and gives a five-minute walk-through for showing the setup to someone else.
+Add `CHECK_OTEL=1` after Step 7 to also check X-Ray and CloudWatch. [docs/demo.md](docs/demo.md) explains each check, and gives a **7-minute demo script** with a pre-event checklist and fallbacks. To check the kongctl files without Konnect access (for example after a kongctl upgrade), run [`scripts/validate-config.sh`](scripts/validate-config.sh).
 
 ## Clean up
 
-Stop billing by removing what you created, **roughly in reverse order**. **[docs/teardown.md](docs/teardown.md) has the commands for everything below, in a safe order.** The EKS cluster and the AgentCore runtimes are the main ongoing costs.
+[docs/teardown.md](docs/teardown.md) removes everything, in a safe order:
 
-- **AgentCore agents** (Step 3): both runtimes (`agent` and `agentjwt`), using the teardown in [Step 3](3-a2a-agent-gateway-agentcore.md#tearing-this-step-down). The CDK bootstrap stack (`CDKToolkit`) stays in the account; delete it only if nothing else uses CDK there.
-- **Echo backend** (Step 4): `kubectl -n kong delete service,deployment httpbin`.
-- **Kong control plane and data plane** (Step 2): use the teardown in [Step 2](2-kong-konnect-data-plane.md#tearing-this-step-down). This also deletes the NLB that Kubernetes created for the data plane.
+1. the Bedrock guardrail
+2. the AgentCore runtime
+3. all Konnect configuration, with one `kongctl delete`
+4. the gateway stack and its secret
+5. the foundation stack
+6. optionally, the domain and the local files
 
-**Remove these yourself, from the console or the CLI:**
-- **Kong Identity** (Steps 3 and 5): the `AuthZ_Server_1` authorization server, in Konnect.
-- **Route 53 records** (Steps 1–2): the `kong-dp.<your domain>` alias and the ACM validation CNAME.
-- **ACM certificate** (Step 1): the `*.<your domain>` certificate in `us-west-2`, once nothing uses it.
-- **AWS Load Balancer Controller** (Step 1): the Helm release in `kube-system`.
-- **Kong Operator** (Step 2): the Helm release in `kong-system`.
-- **EKS cluster** `kong314` (Step 1): this stops the largest ongoing charges (control plane and the `c5.xlarge` node). Deleting the cluster with eksctl also removes its node group.
-- **IAM policies and roles**: `AWSLoadBalancerControllerIAMPolicy`, `bedrock-policy`, `AWSLoadBalancerControllerIAMRole-kong314` and `kaigateway-aws-podid-role` (or the suffixed names you used). Delete the roles before the policies.
-- **Route 53 hosted zone and domain** (Step 1): a hosted zone costs a monthly fee while it exists. The domain registration was set to `--auto-renew`. Turn auto-renew off if you don't want to keep the domain.
-
-Check the Billing console a day later to confirm nothing is still running.
+The NAT gateway, NLB and Fargate tasks are the main ongoing costs. Deleting the two stacks stops them.
 
 ## Repo layout
 
 ```
-├── README.md                              # this walkthrough
-├── 1-eks-cluster.md                       # Step 1: EKS, Load Balancer Controller, Route 53, ACM
-├── 2-kong-konnect-data-plane.md           # Step 2: IAM + Pod Identity, Kong Operator, Konnect CP and EKS DP, NLB, DNS
-├── 3-a2a-agent-gateway-agentcore.md       # Step 3: A2A agent locally → AgentCore → Kong Identity → JWT runtime behind Kong
-├── 4-mcp-gateway.md                       # Step 4: MCP flow explained; in-cluster REST API exposed as MCP tools
-├── 5-kong-identity-oauth2.md              # Step 5: Kong Identity tokens explored; OpenID Connect on /a2a
-├── code/a2a/                              # Step 3 sample agents and Python setup (server_1.py, client_1.py)
-├── scripts/verify.sh                      # end-to-end check of /a2a and /mcp after Step 5
+├── README.md                          # this walkthrough
+├── 1-aws-foundation.md                # Step 1: domain, then VPC + ECS cluster + ACM (CloudFormation)
+├── 2-ai-gateway-on-fargate.md         # Step 2: Konnect AI Gateway, DP certificate, Fargate service, NLB, DNS
+├── 3-kong-identity.md                 # Step 3: Kong Identity issuer + auth strategy + consumer
+├── 4-a2a-agentcore.md                 # Step 4: agent on AgentCore (IAM) behind Kong's Agent Gateway (SigV4)
+├── 5-mcp-gateway.md                   # Step 5: REST API as MCP tools
+├── 6-llm-gateway-bedrock.md           # Step 6: Bedrock behind the LLM Gateway, Guardrails, token limits
+├── 7-observability.md                 # Step 7 (optional): OpenTelemetry → ADOT → X-Ray + CloudWatch dashboard
+├── infra/
+│   ├── 01-foundation.yaml             # CloudFormation: VPC, NAT, ECS cluster, ACM certificate
+│   └── 02-ai-gateway-fargate.yaml     # CloudFormation: task roles, NLB, Fargate service, Route 53 alias,
+│                                      #   optional ADOT sidecar + CloudWatch dashboard (Step 7)
+├── config/kongctl/                    # Kong configuration, applied in order
+│   ├── 02-ai-gateway.yaml             # AI Gateway + data plane certificate
+│   ├── 03a-kong-identity.yaml         # Kong Identity auth server, scope, claim, client
+│   ├── 03b-auth-strategy.yaml         # openid-connect auth strategy + AI Consumer
+│   ├── 04-a2a-agent.yaml              # AI Agent → AgentCore, SigV4
+│   ├── 05-mcp-server.yaml             # AI MCP Server, REST → MCP tools
+│   ├── 06-llm-bedrock.yaml            # Bedrock provider, AI Model, Guardrails + token-limit policies
+│   └── 07-observability.yaml          # global OpenTelemetry policy → ADOT sidecar (Step 7)
+├── code/a2a/                          # sample A2A agent (server_1.py) and client (client_1.py)
+├── scripts/
+│   ├── verify.sh                      # end-to-end check of /a2a, /mcp, /llm (+ X-Ray/CloudWatch with CHECK_OTEL=1)
+│   └── validate-config.sh             # schema check of config/kongctl and policy configs (no Konnect needed)
 ├── docs/
-│   ├── demo.md                            # how to test and demo the finished setup
-│   ├── why-kong-on-aws.md                 # the AWS-first case for (and against) adding Kong
-│   ├── glossary.md                        # every acronym and product term used here
-│   ├── troubleshooting.md                 # per-step problems and fixes
-│   ├── known-issues.md                    # open issues to resolve before production use
-│   ├── solution-overview.md               # solution summary, features, use cases
-│   └── concepts/                          # architecture write-ups: AgentCore, LLM flow, all flows
-└── images/
-    ├── architecture/                      # reference architecture and overview diagrams
-    ├── step3-a2a/, step4-mcp/             # A2A and MCP flow diagrams
-    └── README.md                          # image conventions and index
+│   ├── demo.md                        # test and demo the finished setup (7-minute script)
+│   ├── why-kong-on-aws.md             # the AWS-first case for (and against) adding Kong
+│   ├── solution-overview.md           # solution summary, features, use cases, architecture steps
+│   ├── concepts/                      # all flows, AgentCore + Kong, the LLM Gateway flow
+│   ├── glossary.md                    # every acronym and product term used here
+│   ├── troubleshooting.md             # per-step problems and fixes
+│   ├── known-issues.md                # what to verify on the first live run, and open issues
+│   └── teardown.md                    # remove everything, in a safe order
+└── images/                            # SVG diagrams (+ generate_diagrams.py)
 ```
 
 ## Next steps and further reading
 
-- **Add the LLM Gateway to Bedrock, with Guardrails.** The IAM permissions are already in place. Kong's docs cover the [Bedrock provider](https://developer.konghq.com/ai-gateway/ai-providers/bedrock/) and the [AI AWS Guardrails plugin](https://developer.konghq.com/plugins/ai-aws-guardrails/).
-- **Go further with MCP.** The [AI MCP Proxy plugin](https://developer.konghq.com/plugins/ai-mcp-proxy/) can also proxy existing MCP servers (for example, ones running on AgentCore) and combine several tool sets behind one endpoint. Protect the `/mcp` route from Step 4 with Kong's MCP OAuth2 plugin.
-- **More ways to secure A2A.** Kong's guides show [key authentication](https://developer.konghq.com/how-to/secure-a2a-endpoints/) and [OpenID Connect](https://developer.konghq.com/how-to/secure-a2a-endpoints-with-oidc/) on A2A endpoints, alongside the Kong Identity setup from Step 5.
-- **Token and cost budgets.** See the [AI Rate Limiting Advanced plugin](https://developer.konghq.com/plugins/ai-rate-limiting-advanced/).
-- **AWS references:** [Amazon Bedrock AgentCore](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/), [EKS Pod Identity](https://docs.aws.amazon.com/eks/latest/userguide/pod-identities.html), [AWS Load Balancer Controller](https://kubernetes-sigs.github.io/aws-load-balancer-controller/latest/).
+- **Add a second model provider** as another target of `bedrock-chat`, with failover or semantic routing. See [AI Model](https://developer.konghq.com/ai-gateway/entities/ai-model/).
+- **Budgets in dollars** per team, with Konnect [AI cost management](https://developer.konghq.com/ai-gateway/model-cost-management/).
+- **Proxy AgentCore-hosted MCP servers**, signed with SigV4. See [AI MCP Server](https://developer.konghq.com/ai-gateway/entities/ai-mcp-server/).
+- **Alarms on AI traffic**: CloudWatch alarms on Step 7's token and guardrail metrics.
+- **Kong docs:** [AI Gateway 2.x concepts](https://developer.konghq.com/ai-gateway/ai-gateway-v2-concepts/), [kongctl for AI Gateway](https://developer.konghq.com/ai-gateway/kongctl/), [migrating from Gateway 3.x AI plugins](https://developer.konghq.com/ai-gateway/v2-migration-guide/).
+- **AWS docs:** [Amazon Bedrock AgentCore](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/), [ECS task IAM roles](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-iam-roles.html), [Bedrock Guardrails](https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails.html).
 - **Protocols:** the [A2A protocol](https://a2a-protocol.org/) and the [Model Context Protocol](https://modelcontextprotocol.io/).

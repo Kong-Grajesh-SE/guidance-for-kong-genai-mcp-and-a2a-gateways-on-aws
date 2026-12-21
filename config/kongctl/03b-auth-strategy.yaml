@@ -1,0 +1,43 @@
+# Step 3 (part 2): make the gateway trust Kong Identity, and name the caller.
+#
+# The auth strategy validates bearer tokens (signature, expiry, issuer and
+# audience) against Kong Identity's published keys. Steps 4 to 6 attach it to
+# every agent, MCP server and model, so nothing on the gateway is reachable
+# without a token. The client_id claim maps each token to an AI Consumer, which
+# is how analytics and limits in Konnect know who is calling.
+#
+# Needs:  KONG_IDENTITY_ISSUER     issuer URL of the kong-aws-authz auth server
+#         KONG_IDENTITY_CLIENT_ID  ID of the demo-agent client
+#         KONG_OIDC_CACHE_SALT     any random string (openssl rand -hex 16)
+#
+# Apply (with the earlier files):
+#   kongctl apply -f config/kongctl/02-ai-gateway.yaml \
+#                 -f config/kongctl/03b-auth-strategy.yaml --pat $PAT
+
+_defaults:
+  kongctl:
+    namespace: kong-aws-guidance
+
+ai_gateway_auth_strategies:
+  - ref: kong-identity
+    ai_gateway: !ref kong-aws
+    name: kong-identity
+    display_name: Kong Identity (OAuth2 client credentials)
+    type: openid-connect
+    config:
+      issuer: !env KONG_IDENTITY_ISSUER
+      auth_methods: [bearer]
+      audience_required: [kong-aws-ai-gateway]
+      consumer_by: [custom_id]
+      consumer_claims: [[client_id]]
+      cache_tokens_salt: !env KONG_OIDC_CACHE_SALT
+
+ai_gateway_consumers:
+  - ref: demo-agent
+    ai_gateway: !ref kong-aws
+    name: demo-agent
+    display_name: Demo agent (Kong Identity client demo-agent)
+    type: oauth
+    custom_id: !env KONG_IDENTITY_CLIENT_ID
+    labels:
+      team: demo-team

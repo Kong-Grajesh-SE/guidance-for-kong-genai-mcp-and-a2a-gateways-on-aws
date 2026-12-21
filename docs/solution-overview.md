@@ -1,117 +1,71 @@
 > **About this page.** The solution summary, features, use cases and architecture steps. For the step-by-step deployment, see the [README](../README.md).
 
-# Guidance for Multi-Agent, Multi-Provider Advanced Kong AI Gateway on AWS
+# Guidance for Kong AI Gateway on AWS: LLM, MCP and Agent (A2A) Gateways
 
 ## Summary
-The guide outlines how organizations can build a unified gateway to securely access and orchestrate multiple Generative AI (GenAI) providers in addition to emerging architectural patterns such as Model Context Protocol (MCP) for standardized tool and context exchange, Agent-to-Agent (A2A) communication for distributed AI Agents while maintaining governance, observability, and scalability. These patterns enable more advanced use cases, including multi-agent collaboration, tool chaining, and dynamic decision-making across heterogeneous AI services.
 
-The guide provides a Reference Architecture, deployment considerations, and configuration steps. Designed for the Agentic Era, this guide is intended for Solution Architects, AI Engineers, Platform Teams, and Cloud computing professionals who want to deploy a secure, observable, and highly efficient **Kong AI Gateway**, including its **LLM Gateway**, **MCP Gateway** and **Agent Gateway** environments on Amazon Web Services (AWS).
+Agents make three kinds of calls: to **models**, to **tools** over the Model Context Protocol (MCP) and to **other agents** over Agent-to-Agent (A2A). This guidance deploys **Kong AI Gateway 2.4** in your AWS account as one governed front door for all three. Every caller gets one identity, policies and analytics are shared across the three kinds of traffic, and the only path to Amazon Bedrock and Amazon Bedrock AgentCore is an IAM role you control.
 
-
+It's for solution architects, platform teams, security teams and AI engineers who want to run multi-team, multi-agent GenAI on AWS without spreading credentials and policy across every application.
 
 ## Overview
-As enterprises move from simple GenAI applications to complex multi-agent systems, organizations need an AI connectivity layer that governs interactions safely and at machine speed.
 
-This implementation guide provides instructions to deploy the **Kong AI Gateway** onto **Amazon Elastic Kubernetes Service (Amazon EKS)**. It aims to be pre-configured with defaults allowing users to rapidly spin up Kong's unified gateway, serving as a comprehensive “Context Mesh” that securely brings together APIs, Large Language Models (LLMs), Model Context Protocol (MCP) Servers, and autonomous agents.
+The Kong AI Gateway data plane runs as an **Amazon ECS service on AWS Fargate**, in private subnets across two Availability Zones, behind a Network Load Balancer with an AWS Certificate Manager certificate. There are no servers or Kubernetes clusters to manage. **Kong Konnect** hosts the control plane: the AI Gateway configuration, the **Kong Identity** OAuth2 server and the analytics.
 
-It provides powerful features out-of-the-box, such as Semantic Caching, Semantic Routing across multi-providers, Agent-to-Agent (A2A) governance, Token-based Rate Limiting and advanced AI Cost Optimization (AI Metering and Billing).
+![Reference architecture: apps and agents call an NLB with a Kong Identity token; Kong AI Gateway on ECS Fargate signs calls to Bedrock, Bedrock Guardrails and AgentCore with its task role, and turns a REST API into MCP tools; Konnect manages configuration](../images/architecture/01-reference-architecture.svg)
 
-![Architecture Diagram](../images/architecture/01-reference-architecture.png)
+Kong AI Gateway 2.x is a dedicated runtime (`kong/kong-ai-gateway`) with its own configuration model. Instead of generic services, routes and plugins, you declare what you mean:
 
-The architecture extends beyond a traditional LLM proxy by incorporating the following complementary layers:
+- **AI Models and Model Providers**: the LLM Gateway.
+- **AI MCP Servers**: the MCP Gateway.
+- **AI Agents**: the Agent Gateway.
+- **Auth Strategies, Consumers and AI Policies**: the identity and governance shared by all three.
 
-* **Konnect Control Plane**: responsible for defining APIs and Policies and pushing them to the Kong API Gateway Data Plane.
-* **Kong Data Plane**: where the Kong AI Gateway resides.
-* **Kong AI Gateway**: based on the Kong API Gateway, it comprehends all AI-based capabilities. Logically speaking, it can be divided into the LLM Gateway, MCP Gateway and Agent Gateway.
-* **LLM Gateway** for unified access to multiple model providers.
-* **MCP Gateway** to standardize tool and context exchange via the Model Context Protocol.
-* **Agent Gateway** to orchestrate and govern autonomous and multi-agent systems, including Agent-to-Agent (A2A) communication.
-* **Kong Identity**: plays the Identity Provider (IdP) role, implementing OAuth2 Grants, such as Authorization Code and Client Credentials.
-* **Amazon Bedrock**: provides access to inference services through a unified API.
-* **Amazon Bedrock AgentCore**: provides a managed runtime for executing, scaling, and coordinating AI Agents and MCP Servers.
+Everything is declared in **kongctl** YAML files and applied to Konnect.
 
-Together, these components form a cohesive AI control plane that manages model inference, agent workflows, and contextual interactions across heterogeneous environments.
+## Features and benefits
 
-The solution integrates natively with **Amazon Bedrock** and **Amazon Bedrock AgentCore**, supporting foundation models, managed prompts, and conversation state. Enterprise-grade authentication is enabled through OAuth 2.0 and JWT-based identity providers (such as **Amazon Cognito** or **Kong Identity**), ensuring secure and scalable access for users, applications, and agents.
+- **No AWS credentials outside IAM.** Kong signs calls to Bedrock, Bedrock Guardrails and AgentCore with AWS SigV4, using the Fargate task role. Apps and agents present an OAuth2 token, never an AWS key.
+- **AgentCore stays IAM-only.** AgentCore Runtime keeps its default IAM inbound auth. Agents inside or outside AWS reach it through Kong with a token, and Kong is the only principal allowed to invoke it.
+- **One OpenAI-compatible endpoint for Bedrock.** Any OpenAI SDK, LangChain or Strands client calls Bedrock models through Kong. To switch models or add providers, you change the gateway configuration, not the apps.
+- **Bedrock Guardrails at the gateway.** Your existing guardrail runs on every prompt and response, for every app, with no code changes. It can cover non-Bedrock models published on the same gateway too.
+- **Limits in tokens, not just requests.** Token-based rate limits per model, consumer or group, with dollar budgets available through Konnect cost management.
+- **REST APIs become MCP tools.** Kong turns existing REST endpoints into MCP tools with no MCP server to write. It can also proxy and combine existing MCP servers.
+- **Identity first.** Kong Identity issues short-lived client-credentials tokens. Every model, tool and agent endpoint requires one from the moment it's published.
+- **One view of AI traffic.** Konnect records tokens, cost and latency per consumer across LLM, MCP and A2A calls. Optionally, the same traffic goes to AWS X-Ray and CloudWatch as OpenTelemetry GenAI traces and metrics, with a ready-made dashboard.
+- **Everything as code.** Two CloudFormation templates for AWS, seven kongctl files for Kong, and validation of both without touching your accounts.
 
+## Use cases
 
+1. **Govern agent-to-agent traffic.** Publish agents on AgentCore and elsewhere behind one A2A front door, with consistent identity, limits and logs.
+2. **Give agents tools without credential sprawl.** Expose REST APIs and MCP servers as governed MCP tools, with per-caller and per-tool access control.
+3. **Use Bedrock and other providers through one API.** Standardize on the OpenAI format, route across providers, fail over, and keep apps provider-independent.
+4. **Control AI cost.** Enforce token limits and budgets per team or agent inline, and see spend per consumer as it happens.
+5. **Apply safety once.** Run Bedrock Guardrails and prompt guards at the gateway for every model and app.
 
-## Features and Benefits
-This comprehensive platform delivers a unified enterprise solution for governing interactions across LLMs, MCP-enabled tools, and AI agents, enhanced by **Kong AI Gateway** and **AgentCore** as the execution backbone.
+## Architecture steps
 
-At its core, **Kong LLM Gateway** provides a single, consistent API layer for multiple LLM providers (Amazon Bedrock, OpenAI, Anthropic, etc.) and others—standardizing request and response formats across text generation, embeddings, TTS (Text-To-Speach), STT (Speach-To-Text) and multimodal workloads. It abstracts provider-specific APIs while maintaining flexibility and portability.
+1. **DNS and TLS.** Clients call `https://kong-dp.<domain>`. **Amazon Route 53** resolves it to an internet-facing **Network Load Balancer**, which terminates TLS 1.3 with an **ACM** certificate.
+2. **Gateway.** The NLB forwards to **Kong AI Gateway 2.4** tasks on **Amazon ECS with AWS Fargate**, in private subnets in two Availability Zones. **AWS Secrets Manager** supplies each task's data plane certificate at start-up.
+3. **Control plane.** Each task connects out, over mTLS through a **NAT gateway**, to its **Kong Konnect** AI Gateway. Configuration comes down and telemetry goes up. Prompts and responses never leave your VPC for Konnect.
+4. **Identity.** Kong validates a **Kong Identity** token on every request and maps it to an AI Consumer. Requests without a valid token are rejected at the gateway.
+5. **LLM Gateway.** Model calls run the **Amazon Bedrock Guardrails** and token-limit policies. Kong then calls the **Amazon Bedrock** Converse API, signed with the task role.
+6. **Agent Gateway.** A2A calls are signed with the task role and forwarded to **Amazon Bedrock AgentCore Runtime**, which accepts only IAM-signed calls.
+7. **MCP Gateway.** MCP tool calls become REST calls to your APIs. In the guide that's a sidecar in the same task.
+8. **Observability.** Kong and AgentCore write logs to **Amazon CloudWatch**. Konnect records per-consumer analytics. Optionally, an **AWS Distro for OpenTelemetry** collector in each task sends Kong's GenAI traces to **AWS X-Ray** and its metrics to **CloudWatch**.
 
-The **Kong Context Mesh and MCP Gateway** introduce a standardized interface for tools, plugins, and contextual data sources. This allows models and agents to dynamically discover and invoke external systems (such as APIs, databases, and enterprise services) in a secure and governed way, enabling composable and extensible AI applications.
+## Deploy the guidance
 
-The **Agent Gateway** enables orchestration, routing, and governance of AI Agents. It supports advanced patterns such as multi-agent collaboration and Agent-to-Agent (A2A) communication, allowing agents to coordinate tasks, share context, and delegate execution while remaining within policy boundaries.
+You need an AWS account and a Kong Konnect account. To get one, subscribe to [Kong Konnect on the AWS Marketplace](https://aws.amazon.com/marketplace/pp/prodview-77nhc3l2cn5im).
 
-**Bedrock AgentCore** complements this by acting as the managed execution layer for Agents and MCP Servers. It provides capabilities such as lifecycle management, tool execution, state handling, and scalable runtime environments for agents and workflows. This enables organizations to operationalize agent-based architectures with reliability, elasticity, and governance, without having to build custom orchestration engines from scratch.
+Follow the [README](../README.md):
 
-The platform enables **centralized management** of usage across users, teams, applications, and agents. Administrators can define budgets, enforce rate limits, restrict access to specific models or tools, and implement fine-grained routing and policy controls. Intelligent traffic management includes load balancing, automatic failover, retry strategies, and caching to optimize both performance and cost.
+1. [Build the AWS foundation](../1-aws-foundation.md): VPC, ECS cluster, ACM certificate.
+2. [Run Kong AI Gateway on Fargate](../2-ai-gateway-on-fargate.md), managed from Konnect.
+3. [Set up Kong Identity](../3-kong-identity.md) as the token issuer for every endpoint.
+4. [Put an AgentCore agent behind the Agent Gateway](../4-a2a-agentcore.md), with SigV4.
+5. [Turn a REST API into MCP tools](../5-mcp-gateway.md).
+6. [Put Amazon Bedrock behind the LLM Gateway](../6-llm-gateway-bedrock.md), with Guardrails and token limits.
+7. Optional: [see Kong's AI traffic in AWS X-Ray and CloudWatch](../7-observability.md).
 
-**Security and compliance are foundational**. The solution integrates with **Amazon Bedrock Guardrails** and extends safety, validation, and policy enforcement across all LLM providers, MCP tools, and agent interactions. It supports secure credential handling, token-based authentication, and end-to-end authorization, ensuring that both human users and autonomous agents operate within defined constraints.
-
-**Observability** features provide deep visibility into LLM calls, MCP tool usage, and agent workflows, including logs, metrics, and traces. This enables debugging, auditing, performance tuning, and governance at scale.
-
-**Cost optimization mechanisms** include prompt and response caching, usage attribution across teams and agents, budget enforcement, and real-time monitoring of resource consumption.
-
-All functionality is accessible via APIs and an intuitive administrative UI, allowing operators to manage configurations and policies, while developers and users can test models, invoke tools, and interact with agents.
-
-
-
-## Use Cases
-1. **Agentic Infrastructure Governance**: Provide a dedicated Agent Gateway to standardize A2A security and observability without changing how agents are built.
-1. **MCP Server proxying and RESTful API abstraction**: Interact with upstream MCP servers or connect any Kong-managed Service to the Model Context Protocol (MCP), acting as a protocol bridge, translating between MCP and HTTP.
-1. **Multi-Provider LLM Integration**: Focus on application logic rather than managing complex API calls. Seamlessly switch between different LLM providers (e.g., Amazon Bedrock, Azure OpenAI, Cohere) using a consistent interface.
-1. **AI Cost Control**: Track token consumption across teams and models, set related budgets, and implement semantic caching to eliminate redundant LLM calls.
-1. **Load Balancing**: Distribute high-volume inference requests across multiple LLM endpoints for superior performance and redundancy.
-
-
-
-
-
-## Architecture Overview
-The following outlines the reference implementation architecture for deploying the **Kong AI Gateway on AWS**.
-
-### Architecture Steps
-<!-- 1. **Traffic Ingress**: Client applications and autonomous agents access the **Kong AI Gateway** proxy API via an **Amazon Route 53** endpoint, protected against common web exploits using **AWS Web Application Firewall (WAF)**. -->
-1. **Load Balancing**: Requests are sent a **Network Load Balancer (NLB)** which automatically distributes traffic to **Kong Data Plane** instances running as containers within **Amazon EKS** pods. TLS/SSL is secured using **AWS Certificate Manager (ACM)**.
-1. **Kong AI Gateway Data Plane**: The deployed containers act as your high-performance, low-latency AI proxy. They process plugins natively (e.g., AI Proxy, AI Semantic Cache, AI Prompt Guard) before requests ever reach the foundation models.
-1. **Control Plane (Kong Konnect)**: Kong Data Planes communicate securely with the **Kong Konnect Control Plane**. This provides platform teams with a centralized UI to push declarative configurations, monitor detailed AI analytics, and manage multi-tenant access.
-1. **LLM Integrations**: Kong integrates natively with **Amazon Bedrock** to seamlessly handle prompt translation, model access, and routing to models like **Amazon Nova** or **Anthropic Claude**.
-1. **Guardrails**: Kong leverages **Amazon Bedrock Guardrails** to apply compliance and safety polcies at the Gateway level.
-1. **MCP Server Integrations**: Kong integrates with **Amazon Bedrock AgentCore** to protect and enforce policies related to the existing MCP Servers.
-1. **A2A Integrations**: Agents deployed in **Amazon Bedrock AgentCore** will be able to, through the **Kong Agent Gateway**, interact with other existsing and external Agents.
-1. **AWS Services Integration**:
-    * **Amazon MemoryDB for Redis**: Acts as the high-speed backend for Kong's AI Semantic Caching, Semantic Routing and Semantic Prompt and Response Guards.
-    * **AWS Secrets Manager**: Securely stores Kong Konnect control plane certificates, external model provider credentials, and sensitive configurations.
-    * **Amazon CloudWatch**: Kong Data Planes and the Control Plane stream robust API and AI metrics (token usage, latency, error rates) to CloudWatch.
-
-
-
-
-
-
-## Deploy the Guidance
-Before deploying, ensure you have an active Kong Konnect account. If you do not have one, you can [get started with a free 30-day trial of Kong Konnect on the AWS Marketplace](https://aws.amazon.com/marketplace/pp/prodview-77nhc3l2cn5im).
-
-### Prerequisite CLI Tools
-For the deployment, ensure you have the following command line utilities installed:
-- [**Kong decK**](https://developer.konghq.com/deck/) CLI
-- [**AWS CLI**](https://docs.aws.amazon.com/cli/latest/userguide/cli-chap-getting-started.html)
-- [eksctl](https://github.com/eksctl-io/eksctl)
-- [kubectl](https://kubernetes.io/docs/tasks/tools/#kubectl)
-- [helm](https://helm.sh/docs/intro/install/)
-- [k9s](https://k9scli.io/)
-- [curl](https://curl.se/)
-- [jq](https://jqlang.org/)
-- [jwt-cli](https://github.com/mike-engel/jwt-cli)
-- [wget](https://www.gnu.org/software/wget/)
-
-### Deployment Steps
-1. [AWS and EKS](../1-eks-cluster.md)
-1. [Konnect Control Plane and Data Plane](../2-kong-konnect-data-plane.md)
-1. [Kong Identity](../5-kong-identity-oauth2.md)
-
-
-
+Then run [`scripts/verify.sh`](../scripts/verify.sh), and see [docs/demo.md](demo.md) for a 7-minute walkthrough.

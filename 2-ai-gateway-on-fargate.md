@@ -1,389 +1,210 @@
-# Step 2: Run Kong's data plane on EKS, managed from Konnect
+# Step 2: Run Kong AI Gateway on Fargate, managed from Konnect
 
-[← Step 1](1-eks-cluster.md) · **Step 2** · [Step 3 →](3-a2a-agent-gateway-agentcore.md)
+[← Step 1](1-aws-foundation.md) · **Step 2** · [Step 3 →](3-kong-identity.md)
 
 ## Why this step
 
-Kong works in two halves:
+Kong AI Gateway works in two halves:
 
-- The **control plane** is where you define routes and policies. Here it's **Kong Konnect**, a SaaS service that Kong runs.
-- The **data plane** is the proxy that actually handles traffic. Here it runs **in your EKS cluster**.
+- The **control plane** is where you define models, agents, MCP servers and policies. Here it's a **Konnect AI Gateway**, run by Kong as a SaaS service.
+- The **data plane** is the proxy that handles traffic. Here it's the `kong/kong-ai-gateway` container running as an **ECS service on Fargate** in your VPC.
 
-The data plane pulls configuration from Konnect over an outbound, mutually authenticated connection. Your prompts, model responses and agent messages go through the data plane in your VPC and **do not pass through Konnect**. Konnect receives configuration requests from you and telemetry from the data plane.
+The data plane pulls its configuration from Konnect over an outbound, mutually authenticated (mTLS) connection. Prompts, model responses, tool calls and agent messages go through the data plane in your VPC and **do not pass through Konnect**. Konnect receives configuration from you and telemetry from the data plane.
 
-This step is also where AWS IAM enters the picture. Kong doesn't get AWS access keys. Instead, an **EKS Pod Identity** association gives the Kong pods an IAM role whose policy lists exactly which Bedrock, AgentCore and Secrets Manager actions they may call. You can audit and revoke that access with the same IAM tools you use for everything else.
+This step is also where AWS IAM enters the picture. Kong never gets AWS access keys. The Fargate task runs with an **IAM task role**, and Kong signs every call to Bedrock and AgentCore with AWS SigV4 using that role's temporary credentials. You audit and revoke that access with the IAM tools you already use.
 
 ## What it does, in plain English
 
-1. Creates an IAM policy (`bedrock-policy`) and binds it to a Kubernetes service account through Pod Identity.
-2. Installs the **Kong Operator**, a Kubernetes controller that creates Konnect objects and Kong deployments from YAML.
-3. Uses the operator to create a **control plane** named `kong-aws` in Konnect and a **data plane** named `kong-aws-dp` in EKS.
-4. Puts an internet-facing **NLB** in front of the data plane, with your ACM certificate from Step 1 on port 443.
-5. Points `kong-dp.<your domain>` at the NLB using a Route 53 alias record, then tests it.
+1. Creates a **Konnect AI Gateway** named `kong-aws`, declared in a kongctl file.
+2. Generates the **data plane certificate**: the public half is registered in Konnect, and the private key goes to **AWS Secrets Manager**.
+3. Deploys a CloudFormation stack, [`infra/02-ai-gateway-fargate.yaml`](infra/02-ai-gateway-fargate.yaml), with:
+   - two **Fargate tasks** running `kong/kong-ai-gateway:2.4.1` in the private subnets, one per Availability Zone. An `echo-api` sidecar container in each task backs Step 5.
+   - a **task role** allowing only `bedrock:InvokeModel*`, `bedrock:ApplyGuardrail` and `bedrock-agentcore:InvokeAgentRuntime` in this account. This is the identity Kong signs requests with.
+   - an internet-facing **NLB** with your ACM certificate on port 443 (TLS 1.3 policy, no plain-HTTP listener). It health-checks Kong's readiness endpoint.
+   - a **Route 53 alias**, `kong-dp.<your domain>`, pointing at the NLB.
+4. Checks that the data plane registered with Konnect, and that the gateway answers.
 
 ## Before you start
 
-- Step 1 is complete and `CERTIFICATE_ARN`, `AWS_DOMAIN` and `HOSTED_ZONE_ID` are still exported in your shell.
-- You have a Kong Konnect account. If you don't, start a [free 30-day trial of Kong Konnect on the AWS Marketplace](https://aws.amazon.com/marketplace/pp/prodview-77nhc3l2cn5im).
-- Replace `<YOUR_AWS_ACCOUNT>` with your AWS account ID.
+- Step 1 is complete and `AWS_REGION`, `PROJECT`, `WORKDIR`, `AWS_DOMAIN`, `HOSTED_ZONE_ID`, `VPC_ID`, `PUBLIC_SUBNETS`, `PRIVATE_SUBNETS`, `ECS_CLUSTER` and `CERTIFICATE_ARN` are exported.
+- [kongctl](https://developer.konghq.com/kongctl/) **1.33 or later** (`kongctl version`).
+- A Kong Konnect account. If you don't have one, subscribe to [Kong Konnect on the AWS Marketplace](https://aws.amazon.com/marketplace/pp/prodview-77nhc3l2cn5im). This guide uses the Konnect **US** region, kongctl's default.
 
-> **Heads-up about the IAM policy below.** It allows `bedrock:ApplyGuardrail`, `bedrock:InvokeModel`, `secretsmanager:GetSecretValue` and related actions on `"Resource": "*"`. That is broader than you'd use in production. Scope it down to specific resource ARNs before using this in production. None of the later steps in this guide use it yet: Step 3 reaches AgentCore with OAuth2 tokens, because Kong's AI A2A Proxy plugin can't sign requests with IAM. The role is in place for the LLM Gateway to Bedrock and other AWS calls.
->
-> **Shared AWS account?** If `bedrock-policy` or `kaigateway-aws-podid-role` already exists, use suffixed names (for example `bedrock-policy-kong314`) and use them consistently, as in Step 1.
+> **Who can reach the gateway while you build it.** The stack's `AllowedIngressCidr` parameter controls who can reach port 443. The command below sets it to your current public IP only, which is a good default while you follow the guide. Every endpoint from Step 3 on also requires a Kong Identity token, so you can widen it later for a demo audience.
 
 ---
 
-# Kong
+## Konnect Personal Access Token
 
-Now it's time to create the Konnect Control Plane and deploy the Data Plane in our EKS Cluster. The connections made by the Kong Data Plane to consume AWS services, including for example Bedrock, AgentCore and Secrets Manager, are managed by [EKS Pod Identity](https://docs.aws.amazon.com/eks/latest/userguide/pod-identities.html).
+kongctl authenticates to Konnect with a Personal Access Token (PAT) or a System Account Token. To create a PAT, open Konnect, click your initials in the upper right, select **Personal Access Tokens**, then **+ Generate Token**. Konnect shows it only once.
 
-Here's the policy creation we are going to use with **Pod Identity**.
-
-## Pod Identity
-
-```
-aws iam create-policy \
- --policy-name bedrock-policy \
- --policy-document '{
-	"Version": "2012-10-17",
-	"Statement": [
-		{
-			"Effect": "Allow",
-			"Action": [
-				"bedrock:InvokeModel",
-				"bedrock:InvokeModelWithResponseStream",
-				"bedrock:ApplyGuardrail",
-				"bedrock:CallWithBearerToken",
-				"bedrock-agentcore:InvokeAgentRuntime",
-				"bedrock-agentcore:GetAgentCard",
-				"secretsmanager:ListSecrets",
-				"secretsmanager:GetSecretValue"
-			],
-			"Resource": "*"
-		}
-	]
-}'
-```
-
-The **Pod Identity Association** relates a Kubernetes Service Account to an IAM Role/Policy. In our case, the SA is ``kaigateway-podid-sa``.
-
-```
-kubectl create namespace kong
-kubectl create sa kaigateway-podid-sa -n kong
-```
-
-If you're re-running this step and the namespace already exists, `kubectl create namespace` reports `AlreadyExists`. That's fine.
-
-### Define PodIdentityAssociation
-
-Now, create the **Pod Identity** association. Use your AWS account:
-
-```
-eksctl create podidentityassociation \
-  --cluster kong314 \
-  --region us-west-2 \
-  --namespace kong \
-  --service-account-name kaigateway-podid-sa \
-  --role-name kaigateway-aws-podid-role \
-  --permission-policy-arns arn:aws:iam::<YOUR_AWS_ACCOUNT>:policy/bedrock-policy
-```
-
-## Kong Operator
-
-We are ready to deploy Kong now. Let's install **Kong Operator** which is responsible for creating the Control Plane and deploy the Data Plane.
-
-Install the [Kong Operator](https://developer.konghq.com/operator/)
-
-```
-helm repo add kong https://charts.konghq.com
-helm repo update kong
-```
-
-```
-helm upgrade --install kong-operator kong/kong-operator \
--n kong-system \
---create-namespace \
---set image.tag=2.1.5 \
---set kubernetes-configuration-crds.enabled=true \
---set env.ENABLE_CONTROLLER_KONNECT=true
-```
-
-You can check the Operator’s log with:
-```
-kubectl logs -f $(kubectl get pod -n kong-system -o json | jq -r '.items[].metadata | select(.name | startswith("kong-operator"))' | jq -r '.name') -n kong-system
-```
-
-> **Checkpoint.** The `kubectl logs` command above follows the operator's log. Press `Ctrl+C` to stop following it. The operator pod in `kong-system` should be Running before you continue.
-
-## Konnect Personal Access Token (PAT)
-
-In order to start using the Kong Operator, you need to issue a Konnect Personal Access Token (PAT) or a System Access Token (SAT). To generate your PAT, go to Konnect UI, click on your initials in the upper right corner of the Konnect home page, then select "Personal Access Tokens." Click on "+ Generate Token," name your PAT, set its expiration time, and be sure to copy and save it as an environment variable also named as PAT. Konnect won’t display your PAT again.
-
-```
+```bash
 export PAT=<YOUR_PAT>
+export KONGCTL_DEFAULT_KONNECT_PAT=$PAT     # kongctl reads the token from here
+kongctl get ai-gateways                     # an empty list is fine; an auth error is not
 ```
 
-## Control Plane
+## The data plane certificate
 
-Now, you can create your Control Plane with the first Kong Operator declaration. The first CRD tells the Operator which Konnect region you’re using, and what token (PAT or SAT) to use to authenticate.
+The data plane proves who it is to Konnect with a client certificate. Generate a self-signed one in your private working folder. Only its public half goes to Konnect:
 
-```
-cat <<EOF | kubectl apply -f -
-kind: KonnectAPIAuthConfiguration
-apiVersion: konnect.konghq.com/v1alpha1
-metadata:
-  name: konnect-api-auth-conf
-  namespace: kong
-spec:
-  type: token
-  token: $PAT
-  serverURL: us.api.konghq.com
-EOF
+```bash
+mkdir -p $WORKDIR/dp-cert && cd $WORKDIR/dp-cert
+openssl req -new -x509 -nodes -newkey rsa:2048 -days 1095 \
+  -subj "/CN=kong-aws-dp/C=US" \
+  -keyout tls.key -out tls.crt
+chmod 600 tls.key
+cd - >/dev/null
+export KONG_DP_CERT="$(cat $WORKDIR/dp-cert/tls.crt)"
 ```
 
-The second CRD creates the new Control Plane:
+## Create the AI Gateway in Konnect
 
-```
-cat <<EOF | kubectl apply -f -
-kind: KonnectGatewayControlPlane
-apiVersion: konnect.konghq.com/v1alpha2
-metadata:
- name: kong-aws
- namespace: kong
-spec:
-  createControlPlaneRequest:
-    name: kong-aws
-  konnect:
-    authRef:
-      name: konnect-api-auth-conf
-EOF
+[`config/kongctl/02-ai-gateway.yaml`](config/kongctl/02-ai-gateway.yaml) declares the `kong-aws` AI Gateway and its data plane certificate. All kongctl files in this guide use the `kong-aws-guidance` namespace, so they never touch other resources in your Konnect organization.
+
+Preview, then apply. Run these from the root of this repo:
+
+```bash
+kongctl plan --mode apply -f config/kongctl/02-ai-gateway.yaml
+kongctl apply -f config/kongctl/02-ai-gateway.yaml --auto-approve
 ```
 
-You can check your Data Plane in Konnect UI.
+`plan` lists two creates: the AI Gateway and the certificate. `apply` creates them. `apply` only ever creates and updates; it never deletes. Every later step re-applies the files before it, plus its own.
 
-## Data Plane
+Read the two endpoints the data plane connects to:
 
-The next CRD creates the Data Plane Configuration required to connect to the Control Plane.
-
-```
-cat <<EOF | kubectl apply -f -
-kind: KonnectExtension
-apiVersion: konnect.konghq.com/v1alpha2
-metadata:
- name: konnect-config-aws
- namespace: kong
-spec:
- clientAuth:
-   certificateSecret:
-     provisioning: Automatic
- konnect:
-   controlPlane:
-     ref:
-       type: konnectNamespacedRef
-       konnectNamespacedRef:
-         name: kong-aws
-EOF
+```bash
+export KONG_CP_ENDPOINT="$(kongctl get ai-gateway kong-aws --output json \
+  --jq '.endpoints.configuration | sub("^https://"; "") | sub(":443$"; "")' --jq-raw-output):443"
+export KONG_TELEMETRY_ENDPOINT="$(kongctl get ai-gateway kong-aws --output json \
+  --jq '.endpoints.telemetry | sub("^https://"; "") | sub(":443$"; "")' --jq-raw-output):443"
+echo $KONG_CP_ENDPOINT $KONG_TELEMETRY_ENDPOINT
 ```
 
-Finally, the next CRD deploys the Data Plane asking for a NLB. Make sure you have the CERTIFICATE_ARN env variable set so the NLB has the previously created Digital Certificate attached:
+You should see two hostnames ending in `konghq.com:443`.
 
-```
-cat <<EOF | kubectl apply -f -
-apiVersion: gateway-operator.konghq.com/v1beta1
-kind: DataPlane
-metadata:
- name: kong-aws-dp
- namespace: kong
-spec:
- extensions:
- - kind: KonnectExtension
-   name: konnect-config-aws
-   group: konnect.konghq.com
- deployment:
-   podTemplateSpec:
-     spec:
-       containers:
-       - name: proxy
-         image: kong/kong-gateway:3.14.0.3
- network:
-   services:
-     ingress:
-       name: proxy-kong-aws
-       ports:
-       - name: https
-         port: 443
-         targetPort: 8000
-       - name: http
-         port: 80
-         targetPort: 8000
-       type: LoadBalancer
-       annotations:
-         "service.beta.kubernetes.io/aws-load-balancer-type": "nlb"
-         "service.beta.kubernetes.io/aws-load-balancer-scheme": "internet-facing"
-         "service.beta.kubernetes.io/aws-load-balancer-nlb-target-type": "ip"
-         service.beta.kubernetes.io/aws-load-balancer-ssl-cert: $CERTIFICATE_ARN
-         service.beta.kubernetes.io/aws-load-balancer-ssl-ports: "443"
-         service.beta.kubernetes.io/aws-load-balancer-listen-ports: '[{"HTTP":80},{"HTTPS":443}]'
-         service.beta.kubernetes.io/aws-load-balancer-ssl-negotiation-policy: ELBSecurityPolicy-TLS-1-2-2017-01
-         service.beta.kubernetes.io/aws-load-balancer-backend-protocol: "http"
-EOF
+## Store the certificate and key in Secrets Manager
+
+The Fargate task reads the certificate and key from Secrets Manager when it starts, so the private key never appears in the task definition, CloudFormation or your shell history:
+
+```bash
+export DP_CERT_SECRET_ARN=$(aws secretsmanager create-secret \
+  --region $AWS_REGION \
+  --name $PROJECT/dp-cluster-cert \
+  --description "Kong AI Gateway data plane mTLS certificate and key" \
+  --secret-string "$(jq -n --rawfile cert $WORKDIR/dp-cert/tls.crt --rawfile key $WORKDIR/dp-cert/tls.key '{cert: $cert, key: $key}')" \
+  --query ARN --output text)
+echo $DP_CERT_SECRET_ARN
 ```
 
-Check the Data Plane deployment with:
+If you re-run this step and the secret already exists, update it instead: `aws secretsmanager put-secret-value --secret-id $PROJECT/dp-cluster-cert --secret-string ...` with the same `jq` expression, then set `DP_CERT_SECRET_ARN` from `aws secretsmanager describe-secret --secret-id $PROJECT/dp-cluster-cert --query ARN --output text`.
 
-```
-kubectl get -n kong dataplane kong-aws-dp \
-  -o=jsonpath='{.status.conditions[?(@.type=="Ready")]}' | jq
-```
+## Deploy the data plane on Fargate
 
-You can check the Data Plane's log with:
-```
-kubectl logs -f $(kubectl get pod -n kong -o json | jq -r '.items[].metadata | select(.name | startswith("dataplane-kong-aws"))' | jq -r '.name') -n kong
-```
+```bash
+export MY_IP=$(curl -s https://checkip.amazonaws.com)
 
-You should see your Data Plane in Konnect UI.
-
-#### Check the Load Balancer Listener
-
-If you want, you can check your Load Balancer Listeners. Use the Load Balancer created during the deployment:
-
-```
-export DATA_PLANE_LB=$(kubectl get service -n kong proxy-kong-aws --output=jsonpath='{.status.loadBalancer.ingress[].hostname}')
-```
-
-Get the Load Balancer ARN
-```
-export LB_ARN=$(aws elbv2 describe-load-balancers \
-  --region us-west-2 \
-  --query "LoadBalancers[?DNSName=='$DATA_PLANE_LB'].LoadBalancerArn" \
-  --output text)
+aws cloudformation deploy \
+  --region $AWS_REGION \
+  --stack-name $PROJECT-gateway \
+  --template-file infra/02-ai-gateway-fargate.yaml \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides \
+      ProjectName=$PROJECT \
+      VpcId=$VPC_ID \
+      PublicSubnets=$PUBLIC_SUBNETS \
+      PrivateSubnets=$PRIVATE_SUBNETS \
+      ClusterName=$ECS_CLUSTER \
+      CertificateArn=$CERTIFICATE_ARN \
+      DomainName=$AWS_DOMAIN \
+      HostedZoneId=$HOSTED_ZONE_ID \
+      ClusterControlPlane=$KONG_CP_ENDPOINT \
+      ClusterTelemetryEndpoint=$KONG_TELEMETRY_ENDPOINT \
+      ClusterCertSecretArn=$DP_CERT_SECRET_ARN \
+      AllowedIngressCidr=$MY_IP/32
 ```
 
-Check the Listeners
-```
-aws elbv2 describe-listeners \
-  --region us-west-2 \
-  --load-balancer-arn $LB_ARN \
-  --query "Listeners[].{Port:Port,Protocol:Protocol}" \
-  --output table
-```
+It takes about 5 minutes. CloudFormation waits until the ECS service is stable, which needs both tasks to pass the NLB health check. The health check is Kong's `/status/ready` on port 8100, which answers `200` only after the data plane has loaded its configuration from Konnect. So a finished stack already proves the Konnect connection works.
 
-## Route53
-The last step is responsible for registering the DNS record to AWS Route53.
+What the task runs, in short:
 
-#### Get the Data Plane Load Balancer Name
+| Setting | Value | Why |
+|---|---|---|
+| `KONG_ROLE`, `KONG_DATABASE`, `KONG_KONNECT_MODE` | `data_plane`, `off`, `on` | A database-less data plane managed by Konnect |
+| `KONG_CLUSTER_CONTROL_PLANE`, `KONG_CLUSTER_TELEMETRY_ENDPOINT` | the two endpoints above | Where to fetch configuration and send telemetry |
+| `KONG_CLUSTER_MTLS` | `pki` | Authenticate with the certificate registered in Konnect |
+| `KONG_CLUSTER_CERT`, `KONG_CLUSTER_CERT_KEY` | from Secrets Manager | Injected by ECS at start-up, never stored in the task definition |
+| `KONG_STATUS_LISTEN` | `0.0.0.0:8100` | The readiness endpoint the NLB checks |
+| Task role | `kong-aigw-kong-task` | The IAM identity Kong signs AWS requests with |
 
-Using the Load Balancer Hostname, get its Name
-```
-export LB_NAME=$(aws elbv2 describe-load-balancers \
-  --region us-west-2 \
-  --query "LoadBalancers[?DNSName=='$DATA_PLANE_LB'].LoadBalancerName" \
-  --output text)
-```
+## Check the data plane
 
-#### Get the Load Balancer Hosted Zone Ids
+In Konnect, open **AI Gateway** → `kong-aws` → **Data Plane Nodes**, or ask kongctl:
 
-```
-export LB_HOSTED_ZONE_ID=$(aws elbv2 describe-load-balancers \
-  --region us-west-2 \
-  --names $LB_NAME \
-  --query "LoadBalancers[0].CanonicalHostedZoneId" \
-  --output text)
+```bash
+kongctl get ai-gateway nodes --gateway-name kong-aws
 ```
 
-Now, using both Hosted Zone Ids, create an alias, named ``kong-dp.$AWS_DOMAIN`` to the Load Balancer deployed. Make sure you have the HOSTED_ZONE_ID env variable set as we did in the previous step.
+You should see two nodes, one per Fargate task, with version `2.4.1`.
 
-```
-aws route53 change-resource-record-sets \
-  --hosted-zone-id $HOSTED_ZONE_ID \
-  --change-batch '{
-      "Comment": "Create alias record to NLB",
-      "Changes": [{
-          "Action": "UPSERT",
-          "ResourceRecordSet": {
-              "Name": "'"kong-dp.$AWS_DOMAIN"'",
-              "Type": "A",
-              "AliasTarget": {
-                  "HostedZoneId": "'"$LB_HOSTED_ZONE_ID"'",
-                  "DNSName": "'"$DATA_PLANE_LB"'",
-                  "EvaluateTargetHealth": true
-              }
-          }
-      }]
-  }'
+Follow Kong's logs in CloudWatch:
+
+```bash
+aws logs tail /ecs/$PROJECT --region $AWS_REGION --follow --log-stream-name-prefix kong
 ```
 
-## Test the Load Balancers
+Press `Ctrl+C` to stop following. Look for a line saying the data plane received its configuration, and for no repeated `[error]` lines.
 
-Test HTTP:
+## Test the endpoint
 
-```
-curl http://kong-dp.$AWS_DOMAIN
-```
-
-Test HTTP/S:
-```
+```bash
 curl -i https://kong-dp.$AWS_DOMAIN
 ```
 
-A new DNS name and a new NLB both take a few minutes to settle:
-- **`Could not resolve host`.** Your machine's resolver hasn't picked up the new name yet, even if public DNS has. Check with `dig +short kong-dp.$AWS_DOMAIN @8.8.8.8`. Until your resolver catches up, pin the address for curl:
-  ```
-  export KONG_IP=$(dig +short kong-dp.$AWS_DOMAIN @8.8.8.8 | head -1)
-  curl -i --resolve kong-dp.$AWS_DOMAIN:443:$KONG_IP https://kong-dp.$AWS_DOMAIN
-  ```
-  Add the same `--resolve` option to the `curl` commands in later steps.
-- **`Empty reply from server`.** The NLB accepted the connection but has no healthy target in that zone yet. Wait for the target group to report `healthy` (EC2 console, **Target groups**), then resolve the name again and retry. With one Kong pod and cross-zone load balancing off, NLB addresses in zones without a pod can keep dropping connections, so re-resolve until you get a working address, or add more data plane replicas.
-
 ```
 HTTP/1.1 404 Not Found
-Date: Tue, 28 Apr 2026 18:56:30 GMT
 Content-Type: application/json; charset=utf-8
-Connection: keep-alive
-Content-Length: 103
-X-Kong-Response-Latency: 0
-Server: kong/3.14.0.0-enterprise-edition
-X-Kong-Request-Id: 3c38636dfcb2140c62665b654455083c
-
+...
 {
   "message":"no Route matched with those values",
-  "request_id":"3c38636dfcb2140c62665b654455083c"
+  ...
 }
 ```
 
-### Delete CP/DP
+A **404 from Kong is the success signal.** It proves that DNS, the NLB, TLS with your ACM certificate and the Kong data plane on Fargate all work. Kong returns 404 because nothing is published yet. That starts in Step 3.
 
-If you want to delete both CP and DP run:
+A new DNS name can take a few minutes to reach your resolver. If curl says `Could not resolve host`, pin the address for now and add the same `--resolve` option to later commands:
 
+```bash
+export KONG_IP=$(dig +short kong-dp.$AWS_DOMAIN @8.8.8.8 | head -1)
+curl -i --resolve kong-dp.$AWS_DOMAIN:443:$KONG_IP https://kong-dp.$AWS_DOMAIN
 ```
-kubectl delete dataplane kong-aws-dp -n kong
-kubectl delete konnectextensions.konnect.konghq.com konnect-config-aws -n kong
 
-
-kubectl delete konnectgatewaycontrolplane kong-aws -n kong
-kubectl delete konnectapiauthconfiguration konnect-api-auth-conf -n kong
-
-
-kubectl delete namespace kong
-```
 ---
 
 ## Verify
 
-`curl -i https://kong-dp.$AWS_DOMAIN` returns **`HTTP/1.1 404 Not Found`** with a `Server: kong/...` header and the body `"no Route matched with those values"`.
-
-That 404 is the success signal. It proves DNS → NLB → TLS with your ACM certificate → the Kong pod on EKS all work, and that Kong answered. Kong returns 404 only because you haven't defined any routes yet. That happens in Steps 3 and 4.
+- `kongctl get ai-gateway nodes --gateway-name kong-aws` lists two connected nodes.
+- `curl -i https://kong-dp.$AWS_DOMAIN` returns **`404`** with Kong's `"no Route matched with those values"` body.
 
 ## Common problems
 
-- **`kubectl get ... dataplane` never shows Ready, or the node isn't in Konnect.** Use the two `kubectl logs` commands above (operator and data plane) to see why. A wrong or expired `PAT`, or a Konnect region other than `us` (the guide hard-codes `serverURL: us.api.konghq.com`), are common causes.
-- **`DATA_PLANE_LB` is empty.** The NLB takes a few minutes to provision after the `DataPlane` resource is applied. Wait and re-run the export.
-- **HTTPS fails but HTTP works.** `CERTIFICATE_ARN` was probably not set when you applied the `DataPlane` manifest, so the NLB has no certificate. Check the listeners with the `describe-listeners` command above.
-- **`Could not resolve host` or `Empty reply from server`.** DNS or the NLB targets are still settling. See the notes under [Test the Load Balancers](#test-the-load-balancers).
-- **More:** see [docs/troubleshooting.md](docs/troubleshooting.md#step-2-kong-konnect-data-plane).
+- **The stack waits on `Service` for a long time, then rolls back.** The tasks never became healthy, so the deployment circuit breaker stopped them. Open the stopped tasks' reason: `aws ecs describe-tasks --cluster $ECS_CLUSTER --tasks $(aws ecs list-tasks --cluster $ECS_CLUSTER --desired-status STOPPED --query 'taskArns[0]' --output text) --query 'tasks[0].stoppedReason'`, and read the `kong` log stream. Common causes:
+  - `ResourceInitializationError ... secretsmanager`: the secret ARN is wrong, or the task can't reach Secrets Manager. Check the NAT gateway from Step 1.
+  - Kong logs a certificate or handshake error with the control plane: `KONG_DP_CERT` wasn't the same certificate as the one in Secrets Manager. Re-run the certificate section, then `kongctl apply` and `put-secret-value`.
+  - Kong logs `connection refused` or a DNS error for the cluster endpoint: `KONG_CP_ENDPOINT` or `KONG_TELEMETRY_ENDPOINT` was empty or kept its `https://`.
+- **`curl` hangs, then times out.** Your public IP changed since you deployed (for example, you switched networks). Update `AllowedIngressCidr` as shown in [troubleshooting](docs/troubleshooting.md#curl-hangs-and-times-out).
+- **`kongctl` says `unauthorized`.** `KONGCTL_DEFAULT_KONNECT_PAT` isn't exported, or the PAT expired.
+- **More:** see [docs/troubleshooting.md](docs/troubleshooting.md#step-2-ai-gateway-on-fargate).
 
 ## Tearing this step down
 
-The "Delete CP/DP" block above removes the Kong objects. [docs/teardown.md](docs/teardown.md) removes everything the guide creates, in a safe order.
+```bash
+aws cloudformation delete-stack --region $AWS_REGION --stack-name $PROJECT-gateway
+aws cloudformation wait stack-delete-complete --region $AWS_REGION --stack-name $PROJECT-gateway
+aws secretsmanager delete-secret --region $AWS_REGION --secret-id $PROJECT/dp-cluster-cert --force-delete-without-recovery
+```
 
-[← Step 1](1-eks-cluster.md) · **Step 2** · [Step 3 →](3-a2a-agent-gateway-agentcore.md)
+Deleting the `kong-aws` AI Gateway in Konnect is covered in [docs/teardown.md](docs/teardown.md).
+
+[← Step 1](1-aws-foundation.md) · **Step 2** · [Step 3 →](3-kong-identity.md)

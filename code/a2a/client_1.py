@@ -1,65 +1,139 @@
-import asyncio
+"""A second agent that talks to the AgentCore agent through Kong AI Gateway.
+
+It does what any A2A client agent does:
+  1. gets a short-lived token from Kong Identity (OAuth2 client credentials),
+  2. discovers the remote agent's Agent Card through Kong,
+  3. sends A2A 1.0 JSON-RPC messages to the URL the card advertises.
+
+The caller never holds AWS credentials: Kong checks the token and signs the
+call to Bedrock AgentCore with its own IAM role.
+
+Environment (from Steps 1-3 of the guide):
+  AWS_DOMAIN     the gateway is https://kong-dp.$AWS_DOMAIN
+  ISSUER_URL     Kong Identity issuer
+  CLIENT_ID      Kong Identity client ID
+  CLIENT_SECRET  Kong Identity client secret
+
+Run:  uv run --with httpx python client_1.py
+"""
+
+import os
+import sys
+import time
+import uuid
+
 import httpx
-from a2a.client import A2ACardResolver, ClientFactory, ClientConfig
-from a2a.types import (
-    Message,
-    Part,
-    TextPart,
-    Role,
-    TransportProtocol,
-)
-
-from uuid import uuid4
 
 
+def env(name: str) -> str:
+    value = os.environ.get(name)
+    if not value:
+        sys.exit(f"Missing {name}. Export it first (see Step 3, or source $WORKDIR/env.sh).")
+    return value
 
-async def main():
-    base_url = 'http://kong-dp.kong-demo.com/a2a'
 
-    async with httpx.AsyncClient(timeout=60.0 ) as httpx_client:
-        # 1. Resolve the agent card
-        resolver = A2ACardResolver(
-            httpx_client=httpx_client,
-            base_url=base_url,
+GATEWAY = f"https://kong-dp.{env('AWS_DOMAIN')}"
+AGENT_BASE = f"{GATEWAY}/a2a"
+ISSUER_URL = env("ISSUER_URL")
+CLIENT_ID = env("CLIENT_ID")
+CLIENT_SECRET = env("CLIENT_SECRET")
+
+
+class TokenSource:
+    """Fetches a Kong Identity token and refreshes it shortly before it expires."""
+
+    def __init__(self, http: httpx.Client):
+        self.http = http
+        self.token = None
+        self.expires_at = 0.0
+
+    def get(self) -> str:
+        if self.token and time.time() < self.expires_at - 60:
+            return self.token
+        resp = self.http.post(
+            f"{ISSUER_URL}/oauth/token",
+            data={
+                "grant_type": "client_credentials",
+                "client_id": CLIENT_ID,
+                "client_secret": CLIENT_SECRET,
+                "scope": "ai-gateway",
+            },
         )
-        agent_card = await resolver.get_agent_card()
-        print("----- Agent Card -----")
-        print(agent_card.model_dump_json(indent=2))
-        print("----- Agent Card -----")
+        resp.raise_for_status()
+        body = resp.json()
+        self.token = body["access_token"]
+        self.expires_at = time.time() + int(body.get("expires_in", 900))
+        return self.token
 
-        # 2. Create client via ClientFactory
-        factory = ClientFactory(
-            ClientConfig(
-                supported_transports=[TransportProtocol.jsonrpc],
-                use_client_preference=True,
-                httpx_client=httpx_client,
-            )
-        )
-        client = factory.create(agent_card)
 
-        # 3. Send Messages
-        print("\nAgent ready. Type 'quit' to exit.\n")
+def agent_endpoint(card: dict) -> str:
+    """The JSON-RPC URL the card advertises (Kong rewrites it to the gateway)."""
+    for iface in card.get("supportedInterfaces", []):
+        if iface.get("protocolBinding", "JSONRPC").upper() == "JSONRPC" and iface.get("url"):
+            return iface["url"]
+    return card.get("url") or AGENT_BASE
+
+
+def texts_from_result(result: dict) -> list[str]:
+    """Collect text parts from a Task (artifacts) or a Message result."""
+    out = []
+    task = result.get("task", result)
+    for artifact in task.get("artifacts", []) or []:
+        out += [p["text"] for p in artifact.get("parts", []) if "text" in p]
+    message = result.get("message")
+    if message:
+        out += [p["text"] for p in message.get("parts", []) if "text" in p]
+    return out
+
+
+def main() -> None:
+    with httpx.Client(timeout=60.0) as http:
+        tokens = TokenSource(http)
+
+        def headers() -> dict:
+            return {"Authorization": f"Bearer {tokens.get()}", "A2A-Version": "1.0"}
+
+        card_resp = http.get(f"{AGENT_BASE}/.well-known/agent-card.json", headers=headers())
+        card_resp.raise_for_status()
+        card = card_resp.json()
+        endpoint = agent_endpoint(card)
+        print(f"Agent: {card.get('name')}  ({card.get('description', '')})")
+        print(f"Skills: {', '.join(s.get('name', '') for s in card.get('skills', []))}")
+        print(f"Endpoint from the card: {endpoint}")
+        print("\nType a message, or 'quit' to exit.\n")
+
         while True:
             try:
-                prompt = input("User: ")
+                prompt = input("You: ").strip()
             except (EOFError, KeyboardInterrupt):
                 break
-            if prompt.strip().lower() in ("quit", "exit"):
+            if prompt.lower() in ("quit", "exit"):
                 break
-            message = Message(
-                role=Role.user,
-                parts=[Part(root=TextPart(text=prompt))],
-                messageId=str(uuid4()),
-            )
+            if not prompt:
+                continue
+            payload = {
+                "jsonrpc": "2.0",
+                "id": str(uuid.uuid4()),
+                "method": "SendMessage",
+                "params": {
+                    "message": {
+                        "messageId": str(uuid.uuid4()),
+                        "role": "ROLE_USER",
+                        "parts": [{"text": prompt}],
+                    }
+                },
+            }
+            resp = http.post(endpoint, json=payload, headers=headers())
+            if resp.status_code != 200:
+                print(f"Gateway returned {resp.status_code}: {resp.text[:300]}")
+                continue
+            body = resp.json()
+            if "error" in body:
+                print(f"Agent error: {body['error']}")
+                continue
+            for text in texts_from_result(body.get("result", {})) or ["(no text in the response)"]:
+                print(f"Agent: {text}")
 
-            async for event in client.send_message(message):
-                if isinstance(event, Message):
-                    for part in event.parts:
-                        print(part.root.text)
-                else:
-                    task, update = event
-                    print(task)
 
-
-
-asyncio.run(main())
+if __name__ == "__main__":
+    main()

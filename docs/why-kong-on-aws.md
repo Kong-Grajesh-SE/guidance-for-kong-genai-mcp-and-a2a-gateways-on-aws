@@ -12,13 +12,14 @@ AWS covers a lot of the GenAI stack natively, and covers it well.
 |---|---|
 | **Amazon Bedrock** | Managed access to many foundation models (from Amazon, Anthropic, Meta, Mistral and others) through one AWS API, with IAM, VPC endpoints and CloudTrail built in. **Application inference profiles** with cost allocation tags let you attribute model spend to teams or apps in Cost Explorer. |
 | **Bedrock Guardrails** | Content filters, denied topics, word filters, PII detection and contextual grounding checks. The standalone **ApplyGuardrail** API can check text for models that aren't on Bedrock too, as long as your code calls it. |
-| **Bedrock AgentCore** | A managed runtime for agents and MCP servers (Runtime), plus **AgentCore Gateway**, which turns APIs and Lambda functions into MCP tools and offers semantic tool search, and **AgentCore Identity** for inbound and outbound credentials. Step 3 of this guide deploys an A2A agent to AgentCore Runtime. |
-| **IAM** (and EKS Pod Identity) | Fine-grained, auditable permissions for every AWS call, with no long-lived keys when you use roles. |
+| **Bedrock AgentCore** | A managed runtime for agents and MCP servers (Runtime), plus **AgentCore Gateway**, which turns APIs and Lambda functions into MCP tools and offers semantic tool search, and **AgentCore Identity** for inbound and outbound credentials. Step 4 of this guide deploys an A2A agent to AgentCore Runtime. |
+| **IAM** (and ECS task roles) | Fine-grained, auditable permissions for every AWS call, with no long-lived keys when you use roles. |
+| **Amazon ECS with AWS Fargate** | Runs containers without servers or clusters to manage. This guide runs Kong's data plane on it. |
 | **Amazon API Gateway** | Managed API front door with request throttling, usage plans and API keys, authorizers and WAF integration. |
 | **ALB / NLB** | Load balancing and TLS termination. This guide uses an NLB. |
 | **AWS WAF** | Protection against common web exploits and bots at the edge. |
-| **Amazon CloudWatch** | Logs, metrics, alarms and dashboards. AgentCore writes its runtime logs here (Step 3 tails them). |
-| **AWS Secrets Manager** | Stores and rotates credentials. |
+| **Amazon CloudWatch** | Logs, metrics, alarms and dashboards. Kong's task logs and AgentCore's runtime logs both land here. |
+| **AWS Secrets Manager** | Stores and rotates credentials. This guide keeps Kong's data plane certificate there. |
 | **Amazon MemoryDB / ElastiCache** | Managed Redis-compatible data stores, usable as fast caches and vector stores. |
 
 If all your traffic is one team calling Bedrock models from code you control, this list is very likely enough.
@@ -28,30 +29,33 @@ If all your traffic is one team calling Bedrock models from code you control, th
 The gaps aren't in any single AWS service. They show up once the *number* of things grows: more teams, more agents, more tools, more than one model provider, more than one environment. These are the patterns where a gateway layer like Kong earns its place.
 
 **1. One policy layer across model providers, including ones outside Bedrock.**
-Bedrock already gives you one API across the models it hosts. If teams also call providers that aren't on Bedrock (OpenAI directly, a self-hosted model, another cloud's model service), each integration brings its own SDK, keys and logging. Kong's AI Proxy and AI Proxy Advanced plugins put Bedrock and those other providers behind the same gateway routes, so authentication, limits and logging are applied the same way regardless of where the model lives.
+Bedrock already gives you one API across the models it hosts. If teams also call providers that aren't on Bedrock (OpenAI directly, a self-hosted model, another cloud's model service), each integration brings its own SDK, keys and logging. Kong's **AI Models** put Bedrock and those other providers behind the same OpenAI-compatible endpoint. Authentication, limits and logging then work the same way wherever the model lives (Step 6).
 
 **2. The same governance for LLM, MCP and agent-to-agent traffic.**
-AWS has strong pieces for each kind of traffic (Bedrock for models, AgentCore Gateway for MCP tools, AgentCore Runtime for agents), each with its own configuration. Kong handles all three on one data plane, with its AI Proxy, AI MCP Proxy and AI A2A Proxy plugins, so one consumer identity and one rate-limit policy can apply across a model call, the tool call it triggers and the agent it delegates to. The [all-flows concept doc](concepts/all-flows.md) shows this.
+AWS has strong pieces for each kind of traffic (Bedrock for models, AgentCore Gateway for MCP tools, AgentCore Runtime for agents), each with its own configuration. Kong handles all three on one data plane, as AI Models, AI MCP Servers and AI Agents. One consumer identity and one policy can then apply across a model call, the tool call it triggers and the agent it delegates to. The [all-flows concept doc](concepts/all-flows.md) shows this.
 
 **3. Budgets counted in tokens or dollars, enforced per consumer or group.**
-API Gateway throttles by *requests* per second. Bedrock's cost allocation tags tell you *afterwards* who spent what, and AWS Budgets can alert you. Kong's **AI Rate Limiting Advanced** plugin enforces limits *inline*, counted in tokens or in cost (using per-model input and output prices you configure), scoped per consumer, consumer group, model or provider. Counters can be shared across data plane nodes through Redis, which on AWS can be MemoryDB or ElastiCache.
+API Gateway throttles by *requests* per second. Bedrock's cost allocation tags tell you *afterwards* who spent what, and AWS Budgets can alert you. Kong's **AI Rate Limiting Advanced** policy enforces limits *inline*, counted in tokens or cost, per consumer, consumer group, model or provider (Step 6). Konnect cost management adds dollar budgets. Counters can be shared across gateway tasks through Redis, which on AWS can be ElastiCache or MemoryDB.
 
 **4. Guardrails applied once, at the gateway.**
-Bedrock Guardrails can protect non-Bedrock models through the ApplyGuardrail API, but each application has to call it. Kong's **AI AWS Guardrails** plugin calls your existing Bedrock guardrail from the gateway on requests and responses, so every route that uses it is covered without app changes. Your guardrail definitions stay in Bedrock.
+Bedrock Guardrails can protect non-Bedrock models through the ApplyGuardrail API, but each application has to call it. Kong's **AI AWS Guardrails** policy calls your existing Bedrock guardrail from the gateway on requests and responses, so every model that uses it is covered without app changes (Step 6). Your guardrail definitions stay in Bedrock.
 
 **5. Semantic caching and prompt-level controls.**
-Kong's **AI Semantic Cache** plugin returns a cached response when a new prompt *means* the same thing as an earlier one, using Redis as the vector store. That's different from Bedrock's model-level prompt caching, which reuses a repeated prompt prefix inside one model call. Kong also has prompt guard, prompt template and prompt decorator plugins (described in [Step 3](../3-a2a-agent-gateway-agentcore.md#kong-ai-gateway-plugins)).
+Kong's semantic cache returns a cached response when a new prompt *means* the same thing as an earlier one, using Redis as the vector store. That's different from Bedrock's model-level prompt caching, which reuses a repeated prompt prefix inside one model call. Kong also has prompt guard and sanitizer policies that run without a call to AWS.
 
 **6. One identity layer for the humans, apps and agents calling you.**
-IAM governs what *Kong* may do in AWS. Separately, you need to know *who is calling Kong*. Kong applies key auth, OAuth2 or OpenID Connect at the gateway, with Kong Identity (Step 5), Amazon Cognito or another provider as the issuer, and maps callers to consumers and consumer groups that limits and analytics use.
+IAM governs what *Kong* may do in AWS. Separately, you need to know *who is calling Kong*. Kong applies key auth or OpenID Connect at the gateway, with Kong Identity (Step 3), Amazon Cognito or another provider as the issuer. It maps callers to consumers and consumer groups, which limits and analytics then use.
 
-**7. The same policy across accounts, regions and environments outside AWS.**
-Konnect manages any number of data planes from one control plane. The same routes and plugins can run on EKS in several accounts or regions, and on data planes outside AWS if part of your estate lives elsewhere.
+**7. Callers outside AWS, without AWS credentials.**
+Agents in another cloud, on-premises or at a partner can call agents on AgentCore and models on Bedrock with an OAuth2 token. Kong signs the AWS side with its own IAM role (Step 4), so nothing outside your account holds AWS credentials.
 
-**8. AI-aware observability in one place.**
-Kong records token counts, cost, model, latency and consumer for each AI request in Konnect analytics, and can export traces and metrics over OpenTelemetry to the backend you choose. The AI A2A Proxy plugin adds A2A-specific metrics such as task metadata. The reference architecture also streams Kong metrics into CloudWatch, but this guide doesn't configure that yet.
+**8. The same policy across accounts, regions and environments.**
+Konnect manages any number of data planes from one AI Gateway definition. The same models, agents, MCP servers and policies can run on Fargate in several accounts or regions, and on data planes outside AWS if part of your estate lives elsewhere.
 
-> **Note on scope.** Points 3–5 and 8 describe Kong capabilities that this guide's steps **don't configure yet**. The guide deploys the data plane, the A2A route to AgentCore, an MCP server built from a REST API, and Kong Identity tokens protecting the A2A route.
+**9. AI-aware observability in one place.**
+Kong records token counts, cost, model, latency and consumer for each AI request in Konnect, along with A2A and MCP traffic. Its OpenTelemetry policy exports GenAI traces and metrics to an ADOT collector, and from there to X-Ray and CloudWatch, next to the rest of your AWS telemetry (Step 7).
+
+> **Note on scope.** This guide configures points 1 (with one provider), 2, 3 (token limits), 4, 6, 7 and 9 (Step 7 is optional). Semantic caching, dollar budgets, a second provider and multi-region data planes are described in each step's **Go further** section but not deployed.
 
 ## How Kong uses the AWS services you already pay for
 
@@ -59,34 +63,34 @@ Kong adds to your AWS footprint. It doesn't route around it. Here is what this r
 
 | AWS service | How this guide uses it | Where |
 |---|---|---|
-| **Amazon EKS** | Runs the Kong data plane as pods, managed by the Kong Operator. | Steps 1–2 |
-| **EKS Pod Identity + IAM** | The only way Kong gets AWS permissions. The `bedrock-policy` lists exactly which Bedrock, AgentCore and Secrets Manager actions Kong may call. No step uses it yet. | Step 2 |
-| **Network Load Balancer** | Created by the AWS Load Balancer Controller as Kong's public entry point. | Steps 1–2 |
-| **AWS Certificate Manager** | Wildcard certificate on the NLB's 443 listener, issued and renewed by AWS. | Steps 1–2 |
-| **Route 53** | Domain registration, DNS validation for ACM, and the `kong-dp.<domain>` alias to the NLB. | Steps 1–2 |
-| **Bedrock AgentCore** | Hosts the A2A agent. Its JWT inbound auth trusts Kong Identity tokens, which Kong also checks, so callers don't need AWS credentials. | Steps 3, 5 |
-| **CloudWatch** | AgentCore runtime logs (`aws logs tail`). | Step 3 |
-| **Amazon Bedrock + Guardrails** | IAM permissions are granted (`bedrock:InvokeModel`, `bedrock:ApplyGuardrail`). Shown in the reference architecture, but no route is configured yet. | Step 2 (permissions only) |
-| **Secrets Manager** | IAM permissions are granted (`secretsmanager:GetSecretValue`). The reference architecture stores provider credentials and certificates here. | Step 2 (permissions only) |
-| **MemoryDB for Redis** | In the reference architecture, the backend for semantic caching, semantic routing and semantic guards. Not deployed by this guide. | Architecture only |
-
-The [who-owns-what](#who-owns-what) table below splits these responsibilities between AWS, Kong and you.
+| **Amazon ECS on AWS Fargate** | Runs the Kong AI Gateway data plane as two tasks across two Availability Zones. | Step 2 |
+| **IAM (ECS task role)** | The only way Kong gets AWS permissions. Its policy allows invoking Bedrock models, applying guardrails and invoking AgentCore runtimes in this account, and nothing else. | Steps 2, 4, 6 |
+| **Network Load Balancer** | Kong's public entry point, TLS 1.3, health-checking Kong's readiness endpoint. | Step 2 |
+| **AWS Certificate Manager** | Wildcard certificate on the NLB, validated through Route 53 by CloudFormation, renewed by AWS. | Step 1 |
+| **Route 53** | Domain, certificate validation and the `kong-dp.<domain>` alias. | Steps 1, 2 |
+| **Secrets Manager** | Holds the data plane's mTLS certificate and key, injected into the task at start-up. | Step 2 |
+| **Amazon VPC + NAT gateway** | Private subnets for the tasks; outbound access to Konnect and AWS APIs. | Step 1 |
+| **Bedrock AgentCore** | Hosts the A2A agent with its default IAM auth; Kong invokes it with SigV4. | Step 4 |
+| **Amazon Bedrock** | Serves the model behind `/llm/v1` through the Converse API. | Step 6 |
+| **Bedrock Guardrails** | The guardrail Kong applies to prompts and responses. | Step 6 |
+| **CloudWatch** | Kong task logs, AgentCore runtime logs, ECS Container Insights; with Step 7, Kong's GenAI metrics and a dashboard. | Steps 2, 4, 7 |
+| **AWS X-Ray** | Optional: one trace per request through Kong, with GenAI attributes, through the ADOT collector. | Step 7 |
+| **ElastiCache / MemoryDB** | Not deployed. The optional backend for shared rate-limit counters and semantic caching. | Go further |
 
 ## Who owns what
 
 | AWS-managed | Kong-managed | Your responsibility |
 |---|---|---|
-| EKS control plane | Konnect control plane (SaaS) | EKS worker nodes and upgrades |
-| Network Load Balancer | Kong Identity (OAuth2 server) | Scope of the IAM policy |
-| ACM certificate issuance and renewal | Konnect analytics | Kong routes, plugins and decK files |
-| Route 53 DNS service | Kong Gateway and Operator releases | Konnect PAT and client secrets |
-| Bedrock models | | Agent code (`server_1.py`, …) |
-| Bedrock Guardrails service | | Domain and DNS records |
-| AgentCore runtime | | Guardrail definitions in Bedrock |
-| IAM and Pod Identity service | | Cost monitoring and clean-up |
-| CloudWatch | | |
+| Fargate compute and patching | Konnect control plane (SaaS) | The Kong image version you pin |
+| ECS service scheduling | Kong Identity (OAuth2 server) | Scope of the task role policy |
+| Network Load Balancer | Konnect analytics | kongctl files and CloudFormation templates |
+| ACM certificate issuance and renewal | Kong AI Gateway releases | Konnect PAT, client secrets, data plane certificate |
+| Route 53 DNS service | | Agent code (`server_1.py`, …) |
+| Bedrock models and Guardrails service | | Guardrail definitions in Bedrock |
+| AgentCore runtime | | Domain and DNS records |
+| IAM, Secrets Manager, CloudWatch | | Cost monitoring and clean-up |
 
-The Kong data plane runs in **your** account, on **your** nodes, so patching the nodes and choosing the Kong image version is your job. The control plane (Konnect) and the Kong Identity service are run by Kong. AWS keeps running everything Kong calls.
+The Kong data plane runs in **your** account, so choosing and upgrading the Kong image is your job. Fargate takes care of the hosts. The control plane (Konnect) and the Kong Identity service are run by Kong. AWS runs everything Kong calls.
 
 ## When you probably don't need Kong
 
@@ -95,10 +99,10 @@ Being honest about this makes the rest of the page more useful:
 - **One provider, and it's Bedrock.** Bedrock's single API, IAM, Guardrails and inference profiles cover you well.
 - **One team, one or two apps.** Per-app integration is cheap when there are few apps. A shared gateway adds another component to run.
 - **Low volume or early prototyping.** Budgets and caching matter less when spend is small and usage is predictable.
-- **Your agents and tools all live in AgentCore.** AgentCore Gateway and AgentCore Identity may be all the tool governance you need.
+- **Your agents and tools all live in AgentCore, and so do their callers.** AgentCore Gateway and AgentCore Identity may be all the tool governance you need.
 - **You need only request-count throttling and API keys.** Amazon API Gateway usage plans do this natively.
 
-In any of these cases, you can start AWS-only and add a gateway later. The Kong data plane can sit in front of the same Bedrock and AgentCore endpoints without changing them.
+In any of these cases, you can start AWS-only and add a gateway later. Kong can sit in front of the same Bedrock and AgentCore endpoints without changing them.
 
 ## A decision checklist
 
@@ -114,11 +118,11 @@ Answer yes or no. If you answer **yes to two or more**, Kong is likely worth eva
 
 ## Getting Kong on AWS
 
-You can start with a [free 30-day trial of Kong Konnect on the AWS Marketplace](https://aws.amazon.com/marketplace/pp/prodview-77nhc3l2cn5im). Kong also has an [AWS Marketplace partner page](https://konghq.com/partners/awsmarketplace). Check the listing for current terms, since Marketplace offers change over time.
+Kong Konnect is available on the [AWS Marketplace](https://aws.amazon.com/marketplace/pp/prodview-77nhc3l2cn5im), so you can buy it through your AWS account. Kong also has an [AWS Marketplace partner page](https://konghq.com/partners/awsmarketplace). Check the listing for current terms, since Marketplace offers change over time.
 
 ## Sources
 
-Checked against the vendors' own documentation in November 2026:
+Checked against the vendors' own documentation in December 2026:
 
-- Kong: [AI AWS Guardrails plugin](https://developer.konghq.com/plugins/ai-aws-guardrails/), [AI Rate Limiting Advanced](https://developer.konghq.com/plugins/ai-rate-limiting-advanced/), [LLM cost optimization (semantic cache with Redis)](https://developer.konghq.com/cookbooks/llm-cost-optimization/), [AI MCP Proxy](https://developer.konghq.com/plugins/ai-mcp-proxy/), [AI A2A Proxy](https://developer.konghq.com/plugins/ai-a2a-proxy/), [A2A in AI Gateway](https://developer.konghq.com/ai-gateway/a2a/).
-- AWS: [ApplyGuardrail API](https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails-use-independent-api.html), [Bedrock application inference profiles](https://docs.aws.amazon.com/bedrock/latest/userguide/cost-mgmt-application-inference-profiles.html), [AgentCore Gateway](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway.html), [AgentCore Gateway semantic search](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-using-mcp-semantic-search.html), [API Gateway request throttling](https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-request-throttling.html).
+- Kong: [AI Gateway 2.x concepts](https://developer.konghq.com/ai-gateway/ai-gateway-v2-concepts/), [AI Agent](https://developer.konghq.com/ai-gateway/entities/ai-agent/), [AI MCP Server](https://developer.konghq.com/ai-gateway/entities/ai-mcp-server/), [Bedrock provider](https://developer.konghq.com/ai-gateway/ai-providers/bedrock/), [AI AWS Guardrails policy](https://developer.konghq.com/ai-gateway/policies/ai-aws-guardrails/), [AI Rate Limiting Advanced policy](https://developer.konghq.com/ai-gateway/policies/ai-rate-limiting-advanced/), [OpenID Connect auth strategy](https://developer.konghq.com/ai-gateway/openid-connect/), [kongctl for AI Gateway](https://developer.konghq.com/ai-gateway/kongctl/).
+- AWS: [ApplyGuardrail API](https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails-use-independent-api.html), [Bedrock application inference profiles](https://docs.aws.amazon.com/bedrock/latest/userguide/cost-mgmt-application-inference-profiles.html), [AgentCore Runtime inbound auth](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-oauth.html), [AgentCore Gateway](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway.html), [ECS task IAM roles](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-iam-roles.html), [API Gateway request throttling](https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-request-throttling.html).

@@ -2,184 +2,111 @@
 
 Back to the [README](../README.md).
 
-This page removes everything the guide creates, in an order that avoids leftovers: Kong first (which also deletes its load balancer), then Kong Identity, the Kong Operator, AgentCore, the EKS cluster, the certificate and finally IAM. The EKS cluster and the two AgentCore runtimes are the main ongoing costs, so if you only have a few minutes, do sections 1 to 5.
+This page removes everything the guide creates, in a safe order: the Bedrock guardrail, the AgentCore runtime, the Konnect configuration, the Fargate stack, then the foundation stack. Run it from the root of this repo, section by section, and check each result before moving on.
 
-> **Run once, in November 2026.** The fixes from that run are included. Run the sections in order, read each block before running it, and check its output before moving on.
->
-> **Every block sets what it needs**, so it works in any terminal, including a new one. The region is written out as `us-west-2`. If you used another domain than in the examples, or another suffix for IAM names, change it where the block says so.
+The ongoing costs are the NAT gateway, the NLB, the Fargate tasks and the AgentCore runtime. Removing the two CloudFormation stacks stops most of them.
 
-## 1. Kong data plane, control plane and echo backend (Steps 2 and 4)
-
-The Kong Operator deletes the `kong-aws` control plane in Konnect when its resource is deleted, together with its routes and plugins, so delete these while the operator is still running. Deleting the data plane also deletes its NLB.
+## 0. Restore your session
 
 ```bash
-kubectl -n kong delete service,deployment httpbin --ignore-not-found
-kubectl delete dataplane kong-aws-dp -n kong --wait=true
-kubectl delete konnectextensions.konnect.konghq.com konnect-config-aws -n kong --wait=true
-kubectl delete konnectgatewaycontrolplane kong-aws -n kong --wait=true
-kubectl delete konnectapiauthconfiguration konnect-api-auth-conf -n kong
+source $HOME/kong-aws-guide/env.sh
+export PAT=<YOUR_PAT>
+export KONGCTL_DEFAULT_KONNECT_PAT=$PAT
+export AWS_PAGER=""
 ```
 
-Check in Konnect that **API Gateway → Control planes** no longer lists `kong-aws`. If it does, delete it there.
+kongctl resolves `!env` values even when deleting, so the variables from every step must be set. `env.sh` holds them.
 
-Delete the `kong-dp` DNS record. Set your domain on the first line:
+## 1. Bedrock Guardrail (Step 6)
 
 ```bash
-export AWS_DOMAIN=<your domain>
-export ZONE=$(aws route53 list-hosted-zones --query "HostedZones[?Name=='$AWS_DOMAIN.'].Id" --output text | cut -d'/' -f3)
-export REC=$(aws route53 list-resource-record-sets --hosted-zone-id $ZONE --query "ResourceRecordSets[?Name=='kong-dp.$AWS_DOMAIN.' && Type=='A'] | [0]" --output json)
-echo "$REC"
-aws route53 change-resource-record-sets --hosted-zone-id $ZONE --change-batch "$(jq -n --argjson r "$REC" '{Changes:[{Action:"DELETE",ResourceRecordSet:$r}]}')" --query ChangeInfo.Status --output text
+aws bedrock delete-guardrail --region $AWS_REGION --guardrail-identifier $GUARDRAIL_ID
 ```
 
-The `echo` shows the record before it's deleted. The last command prints `PENDING`, which means the deletion was accepted. If `echo` prints `null`, the record is already gone, and you can skip the last command.
+## 2. AgentCore runtime (Step 4)
 
-Then confirm the load balancer is gone. This can take a minute or two:
+From the `agentcorekong` project folder:
 
 ```bash
-aws elbv2 describe-load-balancers --region us-west-2 --query "LoadBalancers[?starts_with(LoadBalancerName, 'k8s-kong')].LoadBalancerName" --output text
+cd $WORKDIR/agentcorekong
+agentcore remove all -y
+agentcore deploy --region us-west-2
+cd -
 ```
 
-It should print nothing. **Don't continue until it does.** Section 5 removes the controller that deletes load balancers, and a leftover NLB keeps billing after the cluster is gone. If one is still listed after a few minutes, delete it in the EC2 console (**Load Balancers**).
-
-## 2. Kong Identity (Steps 3 and 5)
-
-List the authorization servers first, so you can see what you're deleting:
+`remove all` empties the project and `deploy` applies the removal, deleting the runtime. Its log group stays. Delete it if you don't need the logs:
 
 ```bash
-export PAT=<your Konnect personal access token>
-curl -s https://us.api.konghq.com/v1/auth-servers -H "Authorization: Bearer $PAT" | jq -r '.data[] | "\(.id)  \(.name)  \(.issuer)"'
+aws logs delete-log-group --region $AWS_REGION --log-group-name /aws/bedrock-agentcore/runtimes/$AGENTCORE_ID-DEFAULT
 ```
 
-Delete the one you created in Step 3 (`AuthZ_Server_1`, unless you renamed it). `force=true` is needed: without it, Konnect refuses to delete an auth server that still has clients, scopes or claims, and returns `400`. With it, they're deleted together:
+The CDK bootstrap stack (`CDKToolkit`) stays in the account. Delete it only if nothing else uses CDK there.
+
+## 3. Konnect: models, MCP server, agent, identity, AI Gateway (Steps 2 to 6)
+
+Preview, then delete everything the kongctl files declare:
 
 ```bash
-export AUTHZ_SERVER_ID=$(curl -s https://us.api.konghq.com/v1/auth-servers -H "Authorization: Bearer $PAT" | jq -r '.data[] | select(.name=="AuthZ_Server_1") | .id')
-echo "deleting: $AUTHZ_SERVER_ID"
-curl -s -o /dev/null -w "delete: %{http_code}\n" -X DELETE "https://us.api.konghq.com/v1/auth-servers/$AUTHZ_SERVER_ID?force=true" -H "Authorization: Bearer $PAT"
+FILES=(-f config/kongctl/02-ai-gateway.yaml -f config/kongctl/03a-kong-identity.yaml
+       -f config/kongctl/03b-auth-strategy.yaml -f config/kongctl/04-a2a-agent.yaml
+       -f config/kongctl/05-mcp-server.yaml -f config/kongctl/06-llm-bedrock.yaml
+       -f config/kongctl/07-observability.yaml)
+kongctl delete "${FILES[@]}" --dry-run
+kongctl delete "${FILES[@]}" --auto-approve
 ```
 
-You want `delete: 204`. Tokens it issued stop validating.
+The dry run lists the AI Gateway and everything under it, the Kong Identity authorization server, its scope, claim and client. Deletion is limited to the `kong-aws-guidance` namespace, so nothing else in your organization is touched.
 
-## 3. Kong Operator (Step 2)
+Check:
 
 ```bash
-helm uninstall kong-operator -n kong-system
-kubectl delete namespace kong kong-system --ignore-not-found
+kongctl get ai-gateways
+kongctl get identity auth-servers
 ```
 
-If `kubectl delete namespace kong` hangs for more than 2 minutes, a Kong resource still has a finalizer the operator didn't clear. Press Ctrl+C, list what's left with `kubectl api-resources --verbs=list --namespaced -o name | xargs -n1 kubectl get -n kong --ignore-not-found --show-kind`, and delete it in Konnect by hand.
+Neither should list `kong-aws` or `kong-aws-authz`.
 
-## 4. AgentCore runtimes (Step 3)
-
-Run this in the AgentCore project folder (`agentcorekong`). First empty the project, and check that it's empty:
+## 4. Kong AI Gateway on Fargate (Step 2)
 
 ```bash
-agentcore remove all --yes
-jq '{runtimes: [.runtimes[].name]}' agentcore/agentcore.json
+aws cloudformation delete-stack --region $AWS_REGION --stack-name $PROJECT-gateway
+aws cloudformation wait stack-delete-complete --region $AWS_REGION --stack-name $PROJECT-gateway
+
+aws secretsmanager delete-secret --region $AWS_REGION \
+  --secret-id $PROJECT/dp-cluster-cert --force-delete-without-recovery
 ```
 
-**Only continue if it shows `"runtimes": []`.** If the project still lists a runtime, the next command would simply deploy it again. Then deploy the empty project, which deletes both runtimes (`agent` and `agentjwt`) in AWS, and check:
+This removes the ECS service and tasks, the NLB, the target group, the security groups, both IAM roles, the log group and the `kong-dp.<your domain>` record. If you did Step 7, it also removes the ADOT sidecar's IAM policy, the metrics log group and the CloudWatch dashboard. Metrics already in CloudWatch expire on their own, and X-Ray keeps traces for 30 days.
+
+## 5. Foundation (Step 1)
 
 ```bash
-agentcore deploy --region us-west-2 --yes
-aws bedrock-agentcore-control list-agent-runtimes --region us-west-2 --query "agentRuntimes[?starts_with(agentRuntimeName, 'agentcorekong')].agentRuntimeName" --output text
-aws cloudformation list-stacks --region us-west-2 --stack-status-filter CREATE_COMPLETE UPDATE_COMPLETE --query "StackSummaries[?starts_with(StackName, 'AgentCore-agentcorekong')].StackName" --output text
+aws cloudformation delete-stack --region $AWS_REGION --stack-name $PROJECT-foundation
+aws cloudformation wait stack-delete-complete --region $AWS_REGION --stack-name $PROJECT-foundation
 ```
 
-The runtime list should print nothing. If the stack list still shows `AgentCore-agentcorekong-default`, delete it:
+This removes the ECS cluster, the NAT gateway and its Elastic IP, the VPC and the ACM certificate. CloudFormation also removes the ACM validation record it wrote into your hosted zone.
+
+If the delete fails on the VPC, something outside the guide still uses it (for example a leftover network interface). The stack's **Events** tab names the resource.
+
+## 6. Domain and hosted zone (Step 1, only if you registered a domain for this guide)
+
+A hosted zone costs a monthly fee while it exists, and the registration was set to auto-renew.
 
 ```bash
-aws cloudformation delete-stack --region us-west-2 --stack-name AgentCore-agentcorekong-default
-aws cloudformation wait stack-delete-complete --region us-west-2 --stack-name AgentCore-agentcorekong-default && echo "stack deleted"
+aws route53domains disable-domain-auto-renew --region us-east-1 --domain-name $AWS_DOMAIN
 ```
 
-The CDK bootstrap stack (`CDKToolkit`) was created on the first deploy if your account didn't have one. Leave it unless you know nothing else in the account uses CDK. Deleting it also requires emptying its S3 bucket first.
+To delete the hosted zone, first remove every record except the `NS` and `SOA` records, then run `aws route53 delete-hosted-zone --id $HOSTED_ZONE_ID`. Deleting the zone of a domain you keep breaks its DNS. Skip this if you use the domain for anything else.
 
-## 5. Load Balancer Controller and EKS cluster (Step 1)
-
-Only once section 1 has confirmed the NLB is gone. Deleting the cluster takes about 10 to 15 minutes:
+## 7. Local files
 
 ```bash
-helm uninstall aws-load-balancer-controller -n kube-system
-eksctl delete cluster --name kong314 --region us-west-2 --wait
+rm -rf $HOME/kong-aws-guide      # certificate key, client secret, env.sh, AgentCore project
 ```
 
-`eksctl` also deletes the node group, the Pod Identity add-on and associations, and the CloudFormation stacks it created, usually including the IAM roles it made for the Pod Identity associations.
+Revoke the Konnect Personal Access Token in Konnect if you created it only for this guide.
 
-## 6. Certificate and validation record (Step 1)
+## Check the bill
 
-Set your domain on the first line:
-
-```bash
-export AWS_DOMAIN=<your domain>
-export ZONE=$(aws route53 list-hosted-zones --query "HostedZones[?Name=='$AWS_DOMAIN.'].Id" --output text | cut -d'/' -f3)
-export CERT=$(aws acm list-certificates --region us-west-2 --query "CertificateSummaryList[?DomainName=='*.$AWS_DOMAIN'].CertificateArn | [0]" --output text)
-export VNAME=$(aws acm describe-certificate --certificate-arn $CERT --region us-west-2 --query 'Certificate.DomainValidationOptions[0].ResourceRecord.Name' --output text)
-export VREC=$(aws route53 list-resource-record-sets --hosted-zone-id $ZONE --query "ResourceRecordSets[?Name=='$VNAME' && Type=='CNAME'] | [0]" --output json)
-echo "zone=$ZONE"; echo "cert=$CERT"; echo "record=$VNAME"
-```
-
-All three lines should show values. Then delete the certificate and its validation record:
-
-```bash
-aws acm delete-certificate --certificate-arn $CERT --region us-west-2 && echo "certificate deleted"
-aws route53 change-resource-record-sets --hosted-zone-id $ZONE --change-batch "$(jq -n --argjson r "$VREC" '{Changes:[{Action:"DELETE",ResourceRecordSet:$r}]}')" --query ChangeInfo.Status --output text
-```
-
-If `delete-certificate` says the certificate is in use, a load balancer still references it. Go back to section 1.
-
-## 7. IAM roles and policies (Steps 1 and 2)
-
-This deletes every role and customer-managed policy whose name contains your suffix, roles first. It prints each name as it goes. Set the suffix you used on the first line, for example `kong314`. Don't use a suffix that other people's IAM names might contain.
-
-```bash
-export SUFFIX=kong314
-for r in $(aws iam list-roles --query "Roles[?contains(RoleName, '$SUFFIX')].RoleName" --output text); do
-  echo "role: $r"
-  for a in $(aws iam list-attached-role-policies --role-name $r --query 'AttachedPolicies[].PolicyArn' --output text); do aws iam detach-role-policy --role-name $r --policy-arn $a; done
-  aws iam delete-role --role-name $r && echo "  deleted"
-done
-for p in $(aws iam list-policies --scope Local --query "Policies[?contains(PolicyName, '$SUFFIX')].Arn" --output text); do
-  echo "policy: $p"
-  aws iam delete-policy --policy-arn $p && echo "  deleted"
-done
-```
-
-If nothing prints under "role", `eksctl` already removed the roles in section 5. A policy that's still attached to something won't delete, which protects anything else using it.
-
-> **No suffix?** If you kept the guide's names, delete them one by one instead: the roles `AWSLoadBalancerControllerIAMRole-kong314` and `kaigateway-aws-podid-role`, then the policies `AWSLoadBalancerControllerIAMPolicy` and `bedrock-policy`. In a shared account, only delete names you created. `AWSLoadBalancerControllerIAMPolicy` in particular may already have existed before you started.
-
-## 8. Domain and hosted zone (optional)
-
-Skip this if you used a domain you're keeping. A hosted zone costs a small monthly fee while it exists, and a domain registered in Step 1 renews automatically. Set your domain on the first line:
-
-```bash
-export AWS_DOMAIN=<your domain>
-export ZONE=$(aws route53 list-hosted-zones --query "HostedZones[?Name=='$AWS_DOMAIN.'].Id" --output text | cut -d'/' -f3)
-aws route53 list-resource-record-sets --hosted-zone-id $ZONE --query "ResourceRecordSets[?Type!='NS' && Type!='SOA'].[Name,Type]" --output text
-```
-
-That must print nothing: a hosted zone can't be deleted while it still has records other than `NS` and `SOA`. Then:
-
-```bash
-aws route53 delete-hosted-zone --id $ZONE
-aws route53domains disable-domain-auto-renew --domain-name $AWS_DOMAIN --region us-east-1
-```
-
-Without the zone, the domain stops resolving.
-
-## 9. Credentials and local files
-
-- **Konnect personal access token:** revoke it in Konnect (your initials → **Personal Access Tokens**), unless you'll use it again soon. It may also be in a kongctl profile (`~/.config/kongctl/config.yaml`).
-- **Working folders:** the AgentCore project, the decK files and `mcp-headers.txt` from the steps. None of them hold secrets, but you can delete them.
-
-## Check that nothing is still running
-
-```bash
-eksctl get cluster --region us-west-2
-aws elbv2 describe-load-balancers --region us-west-2 --query 'LoadBalancers[].LoadBalancerName' --output text
-aws bedrock-agentcore-control list-agent-runtimes --region us-west-2 --query 'agentRuntimes[].agentRuntimeName' --output text
-```
-
-None of these should list anything from this guide (`No clusters found` is good). In a shared account, other people's load balancers may still be listed. Check the **Billing** console a day later as well.
+Check the Billing console a day later to confirm nothing is still running: look for ECS, Elastic Load Balancing, NAT gateway (VPC), Bedrock and Bedrock AgentCore charges.

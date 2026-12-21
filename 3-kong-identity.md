@@ -1,251 +1,169 @@
-# Step 5: Protect the A2A route with Kong Identity (OAuth2)
+# Step 3: One token issuer for every agent, with Kong Identity
 
-[← Step 4](4-mcp-gateway.md) · **Step 5** · [README →](README.md)
+[← Step 2](2-ai-gateway-on-fargate.md) · **Step 3** · [Step 4 →](4-a2a-agentcore.md)
 
 ## Why this step
 
-At the end of Step 3, the AgentCore runtime only answers calls that carry a valid Kong Identity token. But Kong forwards *every* request to AWS, valid or not, and leaves the rejection to AgentCore. That works, but the gateway can't tell callers apart, can't apply per-client limits, and gives the same protection only to agents that check tokens themselves.
+Agents calling models, tools and other agents are machine-to-machine traffic. They need short-lived, scoped tokens that the gateway itself checks, so bad calls stop at the edge and every caller can be identified, limited and reported on.
 
-This step makes Kong check the token first. In OAuth2 terms, callers use the **client credentials** grant: each agent or app has a client ID and secret, exchanges them for a short-lived token, and the gateway checks that token on every call. Invalid calls stop at Kong and never reach AWS. Valid calls continue to AgentCore, which checks the token again.
+This guide sets up identity **before** publishing anything. Steps 4 to 6 each attach the same auth strategy to what they publish, so no endpoint is ever reachable without a token, not even for a moment.
 
-You have options for the token issuer on AWS. **Amazon Cognito** is a common choice. This guide uses **Kong Identity**, the OAuth2 authorization server built into Konnect, so tokens, scopes and gateway policy are managed in one place.
+**Kong Identity** is the OAuth2 authorization server built into Konnect. You declare it in the same kongctl files as the gateway, so tokens, scopes and gateway policy live in one place. Amazon Cognito, Okta, Entra ID or any OIDC provider would work the same way with the gateway; only the `issuer` changes.
 
 ## What it does, in plain English
 
-1. Explores the Kong Identity **authorization server**, **scope**, **claim** and **client** you created in Step 3.
-2. Plays both sides by hand: gets a token as the client, decodes it with `jwt-cli`, then **introspects** it as the gateway will.
-3. Adds Kong's **OpenID Connect** plugin to Step 3's `a2a-route`, so Kong checks every token with Kong Identity before the call reaches AgentCore.
-4. Calls `/a2a` without a token and with a bad token (both rejected by Kong with `401`) and with a valid one (the agent answers).
-
-The plugin is added with `deck gateway apply`, which doesn't delete anything, so Step 4's `/mcp` route keeps working.
+1. **Creates the issuer** ([`config/kongctl/03a-kong-identity.yaml`](config/kongctl/03a-kong-identity.yaml)): an authorization server `kong-aws-authz`, a scope, a `team` claim and a client `demo-agent` that uses the client-credentials grant. Tokens last 15 minutes.
+2. **Gets a token** the way an agent would, and decodes it.
+3. **Makes the gateway trust the issuer** ([`config/kongctl/03b-auth-strategy.yaml`](config/kongctl/03b-auth-strategy.yaml)):
+   - An `openid-connect` **auth strategy** checks each token's signature, expiry, issuer and audience against Kong Identity's published keys. Kong doesn't call Kong Identity per request.
+   - An **AI Consumer**, `demo-agent`, is mapped from the token's `client_id` claim. Konnect analytics and per-consumer limits use it to name the caller.
 
 ## Before you start
 
-- Step 3 is complete, including its Kong Identity section, so the `a2a-route` exists on `kong-aws` and AgentCore trusts your client.
-- `PAT`, `AWS_DOMAIN`, `AUTHZ_SERVER_ID`, `ISSUER_URL`, `CLIENT_ID` and `CLIENT_SECRET` are exported (Steps 2 and 3). The API calls use the Konnect **US** region (`us.api.konghq.com`).
-- `jwt-cli` is installed for `jwt decode`.
-
-> **Tested.** This step was run end to end against Kong Gateway `3.14.0.3` on the guide's EKS and Konnect setup. The data plane there enforces global TLS certificate verification, which is why the plugin below sets `ssl_verify: true`.
+- Steps 1 and 2 are complete and `AWS_REGION`, `PROJECT`, `AWS_DOMAIN`, `HOSTED_ZONE_ID`, `ECS_CLUSTER`, `WORKDIR`, `KONG_DP_CERT`, `PAT` and `KONGCTL_DEFAULT_KONNECT_PAT` are exported. `KONG_DP_CERT` is needed because this step re-applies the Step 2 file.
+- [jwt-cli](https://github.com/mike-engel/jwt-cli) to decode tokens (optional, but the step shows its output).
 
 ---
 
-# Explore Kong Identity
+## Create the issuer
 
-## Check your Authorization Server
+`kongctl` generates the client secret on Konnect and writes it **once** to the folder given by `--secret-output-dir`. It never prints it and never exports it again, so keep that folder private:
 
-Kong Identity provides the standard endpoint `$ISSUER_URL/.well-known/openid-configuration`, where you can see the issuer, token, introspection and key endpoints:
-
-```
-curl -s $ISSUER_URL/.well-known/openid-configuration | jq
-```
-
-List the authorization servers in your organization:
-
-```
-curl -sX GET "https://us.api.konghq.com/v1/auth-servers" \
-  -H "Authorization: Bearer $PAT" | jq '.data[] | {id, name, issuer}'
+```bash
+mkdir -p $WORKDIR/identity-secrets && chmod 700 $WORKDIR/identity-secrets
+kongctl apply -f config/kongctl/03a-kong-identity.yaml \
+  --secret-output-dir $WORKDIR/identity-secrets --auto-approve
 ```
 
-### Kong Identity User Interface
+Read back what Konnect created:
 
-You can also check the Konnect UI (**Identity**) for your authorization server and its clients, scopes and claims.
-
-## Explore the Token and Introspection Endpoints
-
-To exercise the introspection endpoint, send some requests to Kong Identity, acting as the consumer and then as the gateway.
-
-### Token Endpoint
-
-First, play the consumer role and use the [**client credentials grant**](https://oauth.net/2/grant-types/client-credentials/) to get an access token:
-
+```bash
+export ISSUER_URL=$(kongctl get identity auth-server kong-aws-authz --output json --jq '.issuer' -r)
+export CLIENT_ID=$(kongctl get identity auth-server client --auth-server-name kong-aws-authz --output json \
+  --jq '(if type == "array" then .[] else . end) | select(.name == "demo-agent") | .id' -r)
+echo "issuer: $ISSUER_URL"
+echo "client: $CLIENT_ID"
 ```
-TOKEN=$(curl -s -X POST "$ISSUER_URL/oauth/token" \
+
+The issuer looks like `https://xxxxxx.us.identity.konghq.com/auth`.
+
+Load the client secret from the capture folder, without printing it:
+
+```bash
+ls -l $WORKDIR/identity-secrets
+export CLIENT_SECRET=$(jq -r '.. | .client_secret? // empty' $(find $WORKDIR/identity-secrets -type f) | head -1)
+echo "secret length: ${#CLIENT_SECRET}"
+```
+
+A length of 0 means the capture file has a different layout from the one the `jq` expression expects. Open the file in `$WORKDIR/identity-secrets` and copy the secret into `CLIENT_SECRET` yourself. If the capture folder is empty, the client already existed before this run. Konnect shows a secret only when it creates the client, so delete the `demo-agent` client in Konnect (**Identity** → `kong-aws-authz` → **Clients**) and re-run the `apply`.
+
+Authorization server names are unique per organization and region. If `apply` reports that `kong-aws-authz` is taken, change `name` in the file.
+
+## Get a token, the way an agent does
+
+The [client credentials grant](https://oauth.net/2/grant-types/client-credentials/) exchanges the client ID and secret for an access token:
+
+```bash
+export TOKEN=$(curl -s -X POST "$ISSUER_URL/oauth/token" \
   -H "Content-Type: application/x-www-form-urlencoded" \
   -d "grant_type=client_credentials" \
   -d "client_id=$CLIENT_ID" \
   -d "client_secret=$CLIENT_SECRET" \
-  -d "scope=scope1" | jq -r '.access_token')
+  -d "scope=ai-gateway" | jq -r '.access_token')
+echo $TOKEN | jwt decode - | sed -n '/Token claims/,$p'
 ```
 
-Decode the access token:
-
 ```
-echo $TOKEN | jwt decode -
-```
-
-You should get output like this. The `sub` field is the same as the `client_id`, and `exp` is 900 seconds after `iat`.
-
-```
-Token header
-------------
-{
-  "typ": "JWT",
-  "alg": "RS256",
-  "kid": "0c6b4da3-e954-43fb-b435-29df04f40bdf"
-}
-
 Token claims
 ------------
 {
-  "aud": [
-    "http://kong.dev"
-  ],
-  "claim1": "claim1",
-  "client_id": "xxxxxx",
+  "aud": ["kong-aws-ai-gateway"],
+  "client_id": "xxxxxxxx",
   "exp": 1771351824,
   "iat": 1771350924,
   "iss": "https://xxxxxxxx.us.identity.konghq.com/auth",
-  "jti": "019c6cbe-1de8-7bb4-b1a4-85c5864a1eb0",
-  "nbf": 1771350924,
-  "scope": "scope1",
-  "sub": "xxxxxx"
+  "scope": "ai-gateway",
+  "sub": "xxxxxxxx",
+  "team": "demo-team"
 }
 ```
 
-You can list the tokens issued to a client:
-```
-curl -sX GET "https://us.api.konghq.com/v1/auth-servers/$AUTHZ_SERVER_ID/clients/$CLIENT_ID/tokens" -H "Authorization: Bearer $PAT" | jq
-```
+Four claims matter to the gateway:
 
-### Introspection Endpoint
+- `iss`: the issuer the auth strategy trusts.
+- `aud`: must be `kong-aws-ai-gateway`.
+- `client_id`: maps the token to the `demo-agent` AI Consumer.
+- `exp`: 900 seconds after `iat`.
 
-Now play the gateway role and ask Kong Identity whether the token is valid. The [`-u` curl option](https://curl.se/docs/manpage.html#-u) sends the client ID and secret.
+The `team` claim comes from the claim you declared. Policies and analytics can use claims like it.
 
-```
-curl -s -X POST "$ISSUER_URL/introspect" \
-  -d "token=$TOKEN" \
-  -u "$CLIENT_ID:$CLIENT_SECRET" | jq
-```
-
-Here's a typical response. `"active": true` means the token is still good.
-
-```
-{
-  "active": true,
-  "claim1": "claim1",
-  "client_id": "xxxxxxxx",
-  "scope": "scope1"
-}
-```
-
-Once the token expires (15 minutes for this client), the endpoint returns:
-
-```
-{
-  "active": false
-}
-```
-
-# Protect the A2A route
-
-Kong's [OpenID Connect plugin](https://developer.konghq.com/plugins/openid-connect/) in `introspection` mode asks Kong Identity "is this token active?" on every request, and rejects the request if it isn't. It uses the same client ID and secret you just used for introspection. When the token is valid, Kong forwards the request with its `Authorization` header unchanged, so AgentCore can check the token again.
-
-Set the values the decK file reads. `cache_tokens_salt` must be an explicit value: decK refuses to sync the plugin without one, so that later syncs don't regenerate it.
+The discovery document lists the issuer and the key set Kong uses to check signatures:
 
 ```bash
-export DECK_ISSUER=$ISSUER_URL
-export DECK_KONG_IDENTITY_INTROSPECTION_URL=$ISSUER_URL/introspect
-export DECK_CLIENT_ID=$CLIENT_ID
-export DECK_CLIENT_SECRET=$CLIENT_SECRET
-export DECK_CACHE_TOKENS_SALT=$(openssl rand -hex 16)
+curl -s $ISSUER_URL/.well-known/openid-configuration | jq '{issuer, token_endpoint, jwks_uri}'
 ```
 
-Write a decK file that attaches the plugin to Step 3's `a2a-route`:
+## Make the gateway trust Kong Identity
+
+Set the three values [`03b-auth-strategy.yaml`](config/kongctl/03b-auth-strategy.yaml) reads. `cache_tokens_salt` is required by the strategy; any random value works, but keep the same one on re-runs so the plan stays clean.
 
 ```bash
-cat > a2a-oidc.yaml << 'EOF'
-_format_version: "3.0"
-plugins:
-- name: openid-connect
-  route: a2a-route
-  instance_name: openid-connect-a2a-kong-identity
-  enabled: true
-  config:
-    issuer: ${{ env "DECK_ISSUER" }}
-    client_id:
-    - ${{ env "DECK_CLIENT_ID" }}
-    client_secret:
-    - ${{ env "DECK_CLIENT_SECRET" }}
-    auth_methods:
-    - introspection
-    introspection_endpoint: ${{ env "DECK_KONG_IDENTITY_INTROSPECTION_URL" }}
-    cache_tokens_salt: ${{ env "DECK_CACHE_TOKENS_SALT" }}
-    ssl_verify: true
+export KONG_IDENTITY_ISSUER=$ISSUER_URL
+export KONG_IDENTITY_CLIENT_ID=$CLIENT_ID
+export KONG_OIDC_CACHE_SALT=${KONG_OIDC_CACHE_SALT:-$(openssl rand -hex 16)}
+```
+
+Apply it together with the gateway file, because it refers to the `kong-aws` gateway by its `ref`:
+
+```bash
+kongctl apply -f config/kongctl/02-ai-gateway.yaml \
+              -f config/kongctl/03b-auth-strategy.yaml --auto-approve
+```
+
+```bash
+kongctl get ai-gateway auth-strategies --gateway-name kong-aws
+kongctl get ai-gateway consumers --gateway-name kong-aws
+```
+
+You should see the `kong-identity` strategy and the `demo-agent` consumer. The strategy does nothing until something uses it. Steps 4, 5 and 6 each list it under `access.auth_strategies`.
+
+> **How a rejection works.** When an auth strategy is attached, AI Gateway sends any request with no token, an invalid token or a token that maps to no known consumer to a built-in anonymous consumer that answers `401 Unauthorized`. The request never reaches the agent, tool or model. You'll see this in Step 4.
+
+## Save your session
+
+Later steps, [`scripts/verify.sh`](scripts/verify.sh) and the demo all need these values. Save them to a private file so a new terminal can pick up where you left off:
+
+```bash
+cat > $WORKDIR/env.sh <<EOF
+export AWS_REGION=$AWS_REGION PROJECT=$PROJECT WORKDIR=$WORKDIR AWS_DOMAIN=$AWS_DOMAIN HOSTED_ZONE_ID=$HOSTED_ZONE_ID
+export ECS_CLUSTER=$ECS_CLUSTER
+export ISSUER_URL=$ISSUER_URL CLIENT_ID=$CLIENT_ID CLIENT_SECRET=$CLIENT_SECRET
+export KONG_IDENTITY_ISSUER=$ISSUER_URL KONG_IDENTITY_CLIENT_ID=$CLIENT_ID KONG_OIDC_CACHE_SALT=$KONG_OIDC_CACHE_SALT
+export KONG_DP_CERT="\$(cat $WORKDIR/dp-cert/tls.crt)"
 EOF
+chmod 600 $WORKDIR/env.sh
 ```
 
-> **Why `ssl_verify: true`.** The plugin's `ssl_verify` defaults to `false`. A data plane with global TLS certificate verification turned on (`tls_certificate_verify`) **rejects the whole configuration** with `ssl_verify cannot be disabled` and keeps running the previous one. Nothing fails in decK or Konnect; the new plugin, and anything applied after it, silently doesn't take effect. Setting it to `true` works on every data plane.
-
-Apply it. Like Step 4, `deck gateway apply` adds the plugin and leaves the rest of the configuration alone:
-
-```bash
-deck gateway apply --konnect-control-plane-name kong-aws --konnect-token $PAT a2a-oidc.yaml
-```
-
-Wait about 10 seconds. To confirm the data plane accepted the new configuration, check its log for errors:
-
-```bash
-kubectl logs -n kong $(kubectl get pod -n kong -o name | grep dataplane-kong-aws) --since=2m | grep -i -E "error|invalid"
-```
-
-No output is good.
-
-### Call the A2A route without a token
-
-The first line of the response should be `HTTP/1.1 401 Unauthorized`, with a `WWW-Authenticate: Bearer ... error="invalid_token"` header:
-
-```bash
-curl -si -X POST https://kong-dp.$AWS_DOMAIN/a2a \
-  --json '{"jsonrpc":"2.0","id":"1","method":"message/send","params":{"message":{"kind":"message","messageId":"msg-001","role":"user","parts":[{"kind":"text","text":"hi"}]}}}' \
-  | grep -i -E "^HTTP|x-kong-upstream-latency|www-authenticate"
-```
-
-**Check who rejected it.** If Kong rejected the call, the response has **no** `X-Kong-Upstream-Latency` header, because it never went upstream. If that header is present, the call reached AgentCore, which means the plugin isn't active (see the log check above).
-
-### Call it with a bad token
-
-```bash
-curl -si -X POST https://kong-dp.$AWS_DOMAIN/a2a -H "Authorization: Bearer not-a-real-token" \
-  --json '{"jsonrpc":"2.0","id":"1","method":"message/send","params":{"message":{"kind":"message","messageId":"msg-001","role":"user","parts":[{"kind":"text","text":"hi"}]}}}' \
-  | grep -i -E "^HTTP|x-kong-upstream-latency|www-authenticate"
-```
-
-Again a `401` from Kong, with no upstream latency header.
-
-### Call it with a token
-
-Get a fresh token by running the command under [Token Endpoint](#token-endpoint) again. Then send the same request with it:
-
-```bash
-curl -s -X POST https://kong-dp.$AWS_DOMAIN/a2a \
-  -H "Authorization: Bearer $TOKEN" \
-  --json '{"jsonrpc":"2.0","id":"1","method":"message/send","params":{"message":{"kind":"message","messageId":"msg-001","role":"user","parts":[{"kind":"text","text":"How much is 100 USD in EUR?"}]}}}' | jq
-```
-
-This time the agent on AgentCore answers with the `that's the response` artifact. Kong checked the token with Kong Identity and passed it on, and AgentCore checked it again. The caller needs an OAuth2 token, never AWS credentials.
-
-> **What about `/mcp`?** MCP clients expect the MCP authorization flow, where the server tells the client where to get a token. Kong's MCP OAuth2 plugin handles that, and is the natural next step for protecting Step 4's route.
+In a new terminal, run `source $WORKDIR/env.sh` and export `PAT` and `KONGCTL_DEFAULT_KONNECT_PAT` again. The PAT is deliberately not saved.
 
 ---
 
 ## Verify
 
-1. `curl -s $ISSUER_URL/.well-known/openid-configuration | jq` returns your authorization server's OpenID configuration.
-2. `echo $TOKEN | jwt decode -` shows `"aud": ["http://kong.dev"]`, `"scope": "scope1"` and `"claim1": "claim1"`.
-3. A call to `/a2a` **without** a token, or with a bad one, returns `401 Unauthorized` with no `X-Kong-Upstream-Latency` header. The same call **with** a fresh token returns the agent's `that's the response` artifact.
-
-[`scripts/verify.sh`](scripts/verify.sh) runs these checks, plus Step 4's, in one go. See [docs/demo.md](docs/demo.md).
+- `kongctl get identity auth-server kong-aws-authz` shows the authorization server.
+- A token from `$ISSUER_URL/oauth/token` decodes with `aud` `kong-aws-ai-gateway` and your `client_id`.
+- `kongctl get ai-gateway auth-strategies --gateway-name kong-aws` lists `kong-identity`.
 
 ## Common problems
 
-- **decK says `openid-connect plugin requires explicit non-empty config values for cache_tokens_salt`.** `DECK_CACHE_TOKENS_SALT` isn't set in this shell. Export it and re-run the apply.
-- **The no-token call returns 401, but with an `X-Kong-Upstream-Latency` header, or `/mcp` suddenly returns 404.** The data plane rejected the new configuration and is still running the old one. Check its log (`kubectl logs ... | grep error`). `ssl_verify cannot be disabled` means the plugin is missing `ssl_verify: true`.
-- **A call with a token still returns `401`.** The token has probably expired (15-minute lifetime). Get a new one and call straight away. If it still fails, introspect the token by hand as shown above to see whether Kong Identity considers it active.
-- **`deck gateway apply` reports that `a2a-route` doesn't exist.** Step 3's configuration isn't on `kong-aws`. Re-run Step 3's `deck gateway sync`, then Step 4's and this step's `apply` commands.
-- **More:** see [docs/troubleshooting.md](docs/troubleshooting.md#step-5-kong-identity).
+- **`CLIENT_SECRET` is empty.** See [Create the issuer](#create-the-issuer): read it from the capture file, or recreate the client.
+- **The token request returns `invalid_client`.** The ID and secret don't match, usually because the secret came from an earlier client. Recreate the client and capture the new secret.
+- **The token has no `aud`, or a different one.** The auth server's `audience` was changed. The auth strategy's `audience_required` must equal it.
+- **`kongctl apply` says `kong-aws` can't be resolved.** You applied `03b-auth-strategy.yaml` on its own. Pass `02-ai-gateway.yaml` too, as shown.
+- **More:** see [docs/troubleshooting.md](docs/troubleshooting.md#step-3-kong-identity).
 
 ## Tearing this step down
 
-Delete the `AuthZ_Server_1` authorization server in Konnect (**Identity**). Deleting the `kong-aws` control plane in [Clean up](README.md#clean-up) removes the plugin. Delete `a2a-oidc.yaml` from your working directory when you're done.
+[docs/teardown.md](docs/teardown.md) deletes the auth strategy, the consumer and the authorization server with `kongctl delete`. Delete `$WORKDIR/identity-secrets` and `$WORKDIR/env.sh` when you're done with the guide.
 
-[← Step 4](4-mcp-gateway.md) · **Step 5** · [README →](README.md)
+[← Step 2](2-ai-gateway-on-fargate.md) · **Step 3** · [Step 4 →](4-a2a-agentcore.md)

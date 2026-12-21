@@ -1,0 +1,454 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Kong AI Gateway on AWS, Step 2: the Kong AI Gateway data plane on Amazon ECS
+  with AWS Fargate, behind an internet-facing NLB with TLS from ACM, with an
+  IAM task role for Bedrock and AgentCore and a Route 53 alias. Optionally
+  (Step 7) an ADOT collector sidecar that exports Kong's OpenTelemetry traces
+  to AWS X-Ray and metrics to Amazon CloudWatch, with a CloudWatch dashboard.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: kong-aigw
+  KongImage:
+    Type: String
+    Default: kong/kong-ai-gateway:2.4.1
+    Description: Pin an exact tag. "latest" moves.
+  DesiredCount:
+    Type: Number
+    Default: 2
+    Description: Data plane tasks. Two spreads them across both AZs.
+  # From the Step 1 stack outputs
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  PublicSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+  PrivateSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+  ClusterName:
+    Type: String
+  CertificateArn:
+    Type: String
+  DomainName:
+    Type: String
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+  # From Konnect (Step 2)
+  ClusterControlPlane:
+    Type: String
+    Description: Konnect AI Gateway configuration endpoint as host:443
+  ClusterTelemetryEndpoint:
+    Type: String
+    Description: Konnect AI Gateway telemetry endpoint as host:443
+  ClusterCertSecretArn:
+    Type: String
+    Description: Secrets Manager secret holding {"cert":..., "key":...} for the data plane certificate
+  AllowedIngressCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: Who may reach the gateway on 443. Narrow this for a private demo.
+  # Step 7 (optional)
+  EnableObservability:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Add the ADOT collector sidecar, turn on Kong tracing, and create the CloudWatch dashboard.
+  AdotImage:
+    Type: String
+    Default: public.ecr.aws/aws-observability/aws-otel-collector:v0.51.0
+  TracingSamplingRate:
+    Type: String
+    Default: "1"
+    Description: Share of requests Kong traces when observability is on (1 = all, fine for a demo; use 0.01-0.1 under load).
+  MetricsNamespace:
+    Type: String
+    Default: KongAIGateway
+
+Conditions:
+  ObservabilityOn: !Equals [!Ref EnableObservability, "true"]
+
+Resources:
+  # ---------------------------------------------------------------- IAM
+  # Used by ECS itself: pull the image, write logs, read the cluster cert secret.
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-task-execution"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-cluster-cert
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref ClusterCertSecretArn
+
+  # Used by Kong at runtime: this is the identity Kong signs SigV4 requests with.
+  # No access keys exist anywhere in this guide.
+  KongTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-kong-task"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*"
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: kong-ai-gateway
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: BedrockModels
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/*"
+                  - !Sub "arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/*"
+              - Sid: BedrockGuardrails
+                Effect: Allow
+                Action: bedrock:ApplyGuardrail
+                Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/*"
+              - Sid: AgentCoreRuntimes
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:InvokeAgentRuntime
+                  - bedrock-agentcore:GetAgentCard
+                Resource: !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/*"
+
+  # Step 7: lets the ADOT sidecar (same task role) write traces and EMF metrics.
+  ObservabilityPolicy:
+    Type: AWS::IAM::Policy
+    Condition: ObservabilityOn
+    Properties:
+      PolicyName: adot-xray-cloudwatch
+      Roles: [!Ref KongTaskRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: XRayWrite
+            Effect: Allow
+            Action:
+              - xray:PutTraceSegments
+              - xray:PutTelemetryRecords
+              - xray:GetSamplingRules
+              - xray:GetSamplingTargets
+            Resource: "*"
+          - Sid: EmfMetricsToLogs
+            Effect: Allow
+            Action:
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+              - logs:DescribeLogStreams
+            Resource:
+              - !GetAtt MetricsLogGroup.Arn
+              - !Sub "${MetricsLogGroup.Arn}:log-stream:*"
+
+  # ---------------------------------------------------------------- logs
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecs/${ProjectName}"
+      RetentionInDays: 14
+
+  # Step 7: where the ADOT collector writes Kong's metrics in Embedded Metric
+  # Format. CloudWatch turns them into metrics in the MetricsNamespace.
+  MetricsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: ObservabilityOn
+    Properties:
+      LogGroupName: !Sub "/${ProjectName}/otel-metrics"
+      RetentionInDays: 7
+
+  # ---------------------------------------------------------------- network
+  NlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "${ProjectName} NLB: HTTPS from clients"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref AllowedIngressCidr
+
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "${ProjectName} Kong tasks: proxy and status ports from the NLB only"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8000
+          ToPort: 8000
+          SourceSecurityGroupId: !Ref NlbSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 8100
+          ToPort: 8100
+          SourceSecurityGroupId: !Ref NlbSecurityGroup
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${ProjectName}-nlb"
+      Type: network
+      Scheme: internet-facing
+      Subnets: !Ref PublicSubnets
+      SecurityGroups: [!Ref NlbSecurityGroup]
+      LoadBalancerAttributes:
+        - Key: load_balancing.cross_zone.enabled
+          Value: "true"
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${ProjectName}-proxy"
+      VpcId: !Ref VpcId
+      TargetType: ip
+      Protocol: TCP
+      Port: 8000
+      # Kong's status listener answers 200 on /status/ready once the data plane
+      # has received its configuration from Konnect.
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: "8100"
+      HealthCheckPath: /status/ready
+      HealthCheckIntervalSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: TLS
+      Port: 443
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates: [{ CertificateArn: !Ref CertificateArn }]
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  DnsRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub "kong-dp.${DomainName}"
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt LoadBalancer.DNSName
+        HostedZoneId: !GetAtt LoadBalancer.CanonicalHostedZoneID
+        EvaluateTargetHealth: true
+
+  # ---------------------------------------------------------------- ECS
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${ProjectName}-dp"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "1024"
+      Memory: "2048"
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt KongTaskRole.Arn
+      ContainerDefinitions:
+        - Name: kong
+          Image: !Ref KongImage
+          Essential: true
+          PortMappings:
+            - { ContainerPort: 8000, Protocol: tcp }
+            - { ContainerPort: 8100, Protocol: tcp }
+          Environment:
+            - { Name: KONG_ROLE, Value: data_plane }
+            - { Name: KONG_DATABASE, Value: "off" }
+            - { Name: KONG_KONNECT_MODE, Value: "on" }
+            - { Name: KONG_CLUSTER_MTLS, Value: pki }
+            - { Name: KONG_CLUSTER_CONTROL_PLANE, Value: !Ref ClusterControlPlane }
+            - { Name: KONG_CLUSTER_SERVER_NAME, Value: !Select [0, !Split [":", !Ref ClusterControlPlane]] }
+            - { Name: KONG_CLUSTER_TELEMETRY_ENDPOINT, Value: !Ref ClusterTelemetryEndpoint }
+            - { Name: KONG_CLUSTER_TELEMETRY_SERVER_NAME, Value: !Select [0, !Split [":", !Ref ClusterTelemetryEndpoint]] }
+            - { Name: KONG_LUA_SSL_TRUSTED_CERTIFICATE, Value: system }
+            - { Name: KONG_PROXY_LISTEN, Value: "0.0.0.0:8000" }
+            - { Name: KONG_STATUS_LISTEN, Value: "0.0.0.0:8100" }
+            - { Name: KONG_PROXY_ACCESS_LOG, Value: /dev/stdout }
+            - { Name: KONG_PROXY_ERROR_LOG, Value: /dev/stderr }
+            - { Name: AWS_REGION, Value: !Ref AWS::Region }
+            - { Name: AWS_DEFAULT_REGION, Value: !Ref AWS::Region }
+            # Step 7: create spans for each request; the OpenTelemetry policy exports them.
+            - !If [ObservabilityOn, { Name: KONG_TRACING_INSTRUMENTATIONS, Value: request }, !Ref AWS::NoValue]
+            - !If [ObservabilityOn, { Name: KONG_TRACING_SAMPLING_RATE, Value: !Ref TracingSamplingRate }, !Ref AWS::NoValue]
+          Secrets:
+            - Name: KONG_CLUSTER_CERT
+              ValueFrom: !Sub "${ClusterCertSecretArn}:cert::"
+            - Name: KONG_CLUSTER_CERT_KEY
+              ValueFrom: !Sub "${ClusterCertSecretArn}:key::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: kong
+        # A small echo API that Step 4 turns into MCP tools. It shares the
+        # task's network namespace, so Kong reaches it on localhost:8080 and
+        # nothing outside the task can.
+        - Name: echo-api
+          Image: mccutchen/go-httpbin:2.26.0
+          Essential: false
+          PortMappings:
+            - { ContainerPort: 8080, Protocol: tcp }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: echo-api
+        # Step 7: the ADOT collector. Kong's OpenTelemetry policy sends OTLP/HTTP
+        # to localhost:4318; the collector forwards traces to X-Ray and metrics
+        # (as Embedded Metric Format) to CloudWatch, signing with the task role.
+        - !If
+          - ObservabilityOn
+          - Name: adot-collector
+            Image: !Ref AdotImage
+            Essential: false
+            Environment:
+              - Name: AOT_CONFIG_CONTENT
+                Value: !Sub |
+                  receivers:
+                    otlp:
+                      protocols:
+                        http:
+                          endpoint: 0.0.0.0:4318
+                  processors:
+                    batch:
+                      timeout: 10s
+                  exporters:
+                    awsxray:
+                      region: ${AWS::Region}
+                      indexed_attributes:
+                        - gen_ai.request.model
+                        - gen_ai.provider.name
+                        - kong.a2a.operation
+                    awsemf:
+                      region: ${AWS::Region}
+                      namespace: ${MetricsNamespace}
+                      log_group_name: /${ProjectName}/otel-metrics
+                      dimension_rollup_option: NoDimensionRollup
+                      resource_to_telemetry_conversion:
+                        enabled: false
+                  service:
+                    pipelines:
+                      traces:
+                        receivers: [otlp]
+                        processors: [batch]
+                        exporters: [awsxray]
+                      metrics:
+                        receivers: [otlp]
+                        processors: [batch]
+                        exporters: [awsemf]
+            LogConfiguration:
+              LogDriver: awslogs
+              Options:
+                awslogs-group: !Ref LogGroup
+                awslogs-region: !Ref AWS::Region
+                awslogs-stream-prefix: adot
+          - !Ref AWS::NoValue
+
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: HttpsListener
+    Properties:
+      ServiceName: !Sub "${ProjectName}-dp"
+      Cluster: !Ref ClusterName
+      TaskDefinition: !Ref TaskDefinition
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      PropagateTags: SERVICE
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker: { Enable: true, Rollback: true }
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnets
+          SecurityGroups: [!Ref TaskSecurityGroup]
+      LoadBalancers:
+        - ContainerName: kong
+          ContainerPort: 8000
+          TargetGroupArn: !Ref TargetGroup
+
+  # Step 7: one CloudWatch dashboard for LLM, MCP and A2A traffic. SEARCH()
+  # expressions match whatever dimensions Kong attaches, so the widgets don't
+  # depend on exact dimension names.
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Condition: ObservabilityOn
+    Properties:
+      DashboardName: !Sub "${ProjectName}-ai-traffic"
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              {"type": "text", "x": 0, "y": 0, "width": 24, "height": 2,
+               "properties": {"markdown": "## Kong AI Gateway on AWS\nLLM, MCP and A2A traffic through Kong AI Gateway on Fargate. Metrics come from Kong's OpenTelemetry policy through the ADOT collector. Traces: **X-Ray > Traces**."}},
+              {"type": "metric", "x": 0, "y": 2, "width": 12, "height": 6,
+               "properties": {"title": "LLM tokens (gen_ai.client.token.usage)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                 "metrics": [[{"expression": "SEARCH('{${Ns}} MetricName=\"gen_ai.client.token.usage\"', 'Sum', 60)", "id": "tokens"}]]}},
+              {"type": "metric", "x": 12, "y": 2, "width": 12, "height": 6,
+               "properties": {"title": "LLM request duration, seconds (gen_ai.server.request.duration)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                 "metrics": [[{"expression": "SEARCH('{${Ns}} MetricName=\"gen_ai.server.request.duration\"', 'Average', 60)", "id": "llmlat"}]]}},
+              {"type": "metric", "x": 0, "y": 8, "width": 8, "height": 6,
+               "properties": {"title": "A2A requests (kong.gen_ai.a2a.request.count)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                 "metrics": [[{"expression": "SEARCH('{${Ns}} MetricName=\"kong.gen_ai.a2a.request.count\"', 'Sum', 60)", "id": "a2a"}]]}},
+              {"type": "metric", "x": 8, "y": 8, "width": 8, "height": 6,
+               "properties": {"title": "MCP operation duration, seconds", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                 "metrics": [[{"expression": "SEARCH('{${Ns}} MetricName=\"mcp.server.operation.duration\" OR MetricName=\"mcp.client.operation.duration\"', 'Average', 60)", "id": "mcp"}]]}},
+              {"type": "metric", "x": 16, "y": 8, "width": 8, "height": 6,
+               "properties": {"title": "Bedrock Guardrails latency (kong.gen_ai.aws.guardrails.latency)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                 "metrics": [[{"expression": "SEARCH('{${Ns}} MetricName=\"kong.gen_ai.aws.guardrails.latency\"', 'Average', 60)", "id": "guard"}]]}},
+              {"type": "log", "x": 0, "y": 14, "width": 24, "height": 6,
+               "properties": {"title": "Kong errors (last hour)", "region": "${AWS::Region}", "view": "table",
+                 "query": "SOURCE '/ecs/${ProjectName}' | fields @timestamp, @message | filter @logStream like /^kong/ and @message like /\\[error\\]/ | sort @timestamp desc | limit 20"}}
+            ]
+          }
+        - Ns: !Ref MetricsNamespace
+
+Outputs:
+  GatewayUrl:
+    Value: !Sub "https://kong-dp.${DomainName}"
+  LoadBalancerDnsName:
+    Value: !GetAtt LoadBalancer.DNSName
+  ServiceName:
+    Value: !GetAtt Service.Name
+  KongTaskRoleArn:
+    Value: !GetAtt KongTaskRole.Arn
+  LogGroupName:
+    Value: !Ref LogGroup
+  DashboardUrl:
+    Condition: ObservabilityOn
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/${ProjectName}-ai-traffic"
+  MetricsNamespace:
+    Condition: ObservabilityOn
+    Value: !Ref MetricsNamespace

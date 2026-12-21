@@ -1,0 +1,93 @@
+# Step 6: an OpenAI-compatible LLM endpoint in front of Amazon Bedrock, with a
+# Bedrock Guardrail and a token rate limit applied at the gateway.
+#
+# Clients call POST https://kong-dp.<domain>/llm/v1/chat/completions with
+# "model": "bedrock-chat" and a Kong Identity token. Kong translates the call to
+# the Bedrock Converse API and signs it with the ECS task role. No Bedrock
+# credentials or API keys exist anywhere in this configuration.
+#
+# Needs:  BEDROCK_MODEL_ID   Bedrock model or inference profile ID (Step 6)
+#         GUARDRAIL_ID       Bedrock guardrail ID (Step 6)
+#         GUARDRAIL_VERSION  Bedrock guardrail version, for example 1
+#
+# Apply (with the earlier files):
+#   kongctl apply -f config/kongctl/02-ai-gateway.yaml \
+#                 -f config/kongctl/03b-auth-strategy.yaml \
+#                 -f config/kongctl/04-a2a-agent.yaml \
+#                 -f config/kongctl/05-mcp-server.yaml \
+#                 -f config/kongctl/06-llm-bedrock.yaml --pat $PAT
+
+_defaults:
+  kongctl:
+    namespace: kong-aws-guidance
+
+ai_gateway_model_providers:
+  - ref: aws-bedrock
+    ai_gateway: !ref kong-aws
+    name: aws-bedrock
+    display_name: Amazon Bedrock (ECS task role)
+    type: bedrock
+    config:
+      auth:
+        # No keys: the AWS default credential chain, which on Fargate is the
+        # task role from the Step 2 stack.
+        type: aws
+
+ai_gateway_models:
+  - ref: bedrock-chat
+    ai_gateway: !ref kong-aws
+    name: bedrock-chat
+    display_name: Bedrock chat model
+    type: model
+    enabled: true
+    formats:
+      - type: openai
+    capabilities: [generate]
+    access:
+      auth_strategies: [kong-identity]
+    config:
+      route:
+        paths: [/llm/v1]
+        model:
+          body_param: model
+          values: [bedrock-chat]
+    targets:
+      - name: !env BEDROCK_MODEL_ID
+        provider: aws-bedrock
+        config:
+          type: bedrock
+          region: us-west-2
+    policies:
+      - !ref bedrock-guardrail
+      - !ref token-limit
+    labels:
+      provider: amazon-bedrock
+
+ai_gateway_policies:
+  - ref: bedrock-guardrail
+    ai_gateway: !ref kong-aws
+    name: bedrock-guardrail
+    display_name: Amazon Bedrock Guardrail on prompts and responses
+    type: ai-aws-guardrails
+    enabled: true
+    config:
+      aws_region: us-west-2
+      guardrails_id: !env GUARDRAIL_ID
+      guardrails_version: !env GUARDRAIL_VERSION
+      guarding_mode: BOTH
+      rejection_mode: verbose
+
+  - ref: token-limit
+    ai_gateway: !ref kong-aws
+    name: token-limit
+    display_name: 2,000 tokens per minute on bedrock-chat
+    type: ai-rate-limiting-advanced
+    enabled: true
+    config:
+      tokens_count_strategy: total_tokens
+      policies:
+        # No match conditions: applies to every request to the model this
+        # policy is attached to.
+        - limits:
+            - limit: 2000
+              window_size: 60

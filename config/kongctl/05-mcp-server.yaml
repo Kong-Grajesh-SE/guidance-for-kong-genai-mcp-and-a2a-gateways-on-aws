@@ -1,0 +1,78 @@
+# Step 5: turn a REST API into MCP tools, with no MCP server to write.
+#
+# The REST API is the echo-api sidecar in the same Fargate task, reachable
+# only from Kong on localhost:8080. Tool paths start with /mcp because they
+# must match the route; strip_path removes it before Kong calls the upstream,
+# so check-inventory becomes GET http://localhost:8080/anything/inventory?sku=...
+#
+# Needs:  MCP_SESSION_SECRET  random string that encrypts MCP session IDs
+#                             (openssl rand -hex 32)
+#
+# Apply (with the earlier files):
+#   kongctl apply -f config/kongctl/02-ai-gateway.yaml \
+#                 -f config/kongctl/03b-auth-strategy.yaml \
+#                 -f config/kongctl/04-a2a-agent.yaml \
+#                 -f config/kongctl/05-mcp-server.yaml --pat $PAT
+
+_defaults:
+  kongctl:
+    namespace: kong-aws-guidance
+
+ai_gateway_mcp_servers:
+  - ref: inventory-mcp
+    ai_gateway: !ref kong-aws
+    name: inventory-mcp
+    display_name: Inventory and orders (REST API as MCP tools)
+    type: conversion-listener
+    enabled: true
+    access:
+      acl_attribute_type: consumer
+      auth_strategies: [kong-identity]
+    config:
+      url: http://localhost:8080/anything
+      route:
+        paths: [/mcp]
+        strip_path: true
+      logging:
+        payloads: false
+        audits: true
+      server:
+        timeout: 60000
+        # Client-side sessions: Kong encrypts the session state into the
+        # Mcp-Session-Id it hands the client, so any Fargate task can serve
+        # the next call. No Redis, no sticky load balancing.
+        session:
+          strategy: client
+          client:
+            secrets: [!env MCP_SESSION_SECRET]
+    tools:
+      - name: check-inventory
+        description: Check how many units of a product are in stock, by SKU.
+        method: GET
+        path: /mcp/inventory
+        annotations:
+          title: Check inventory
+          read_only_hint: true
+        parameters:
+          - name: sku
+            in: query
+            required: true
+            description: The product SKU to look up.
+            schema:
+              type: string
+      - name: list-orders
+        description: List recent orders, optionally filtered by status.
+        method: GET
+        path: /mcp/orders
+        annotations:
+          title: List orders
+          read_only_hint: true
+        parameters:
+          - name: status
+            in: query
+            required: false
+            description: Only return orders with this status, for example shipped.
+            schema:
+              type: string
+    labels:
+      backend: echo-api

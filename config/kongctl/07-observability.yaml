@@ -1,0 +1,46 @@
+# Step 7 (optional): send Kong's OpenTelemetry traces and metrics to AWS.
+#
+# A global OpenTelemetry policy covers every model, MCP server and agent on
+# the gateway. It sends OTLP/HTTP to the ADOT collector sidecar in the same
+# Fargate task (localhost:4318), which forwards traces to AWS X-Ray and metrics
+# to Amazon CloudWatch. Turn the sidecar on first: Step 2's stack with
+# EnableObservability=true.
+#
+# Spans and metrics follow the OpenTelemetry GenAI semantic conventions
+# (gen_ai.request.model, gen_ai.usage.input_tokens, gen_ai.client.token.usage,
+# ...) plus Kong's own (kong.a2a, kong.gen_ai.a2a.request.count, ...).
+#
+# Apply (with the earlier files):
+#   kongctl apply -f config/kongctl/02-ai-gateway.yaml \
+#                 -f config/kongctl/03b-auth-strategy.yaml \
+#                 -f config/kongctl/04-a2a-agent.yaml \
+#                 -f config/kongctl/05-mcp-server.yaml \
+#                 -f config/kongctl/06-llm-bedrock.yaml \
+#                 -f config/kongctl/07-observability.yaml --auto-approve
+
+_defaults:
+  kongctl:
+    namespace: kong-aws-guidance
+
+ai_gateway_policies:
+  - ref: opentelemetry
+    ai_gateway: !ref kong-aws
+    name: opentelemetry
+    display_name: OpenTelemetry to AWS X-Ray and CloudWatch (ADOT sidecar)
+    type: opentelemetry
+    enabled: true
+    global: true
+    config:
+      traces_endpoint: http://localhost:4318/v1/traces
+      resource_attributes:
+        service.name: kong-ai-gateway
+        deployment.environment: kong-aws-guidance
+      propagation:
+        default_format: w3c
+      metrics:
+        endpoint: http://localhost:4318/v1/metrics
+        push_interval: 30
+        enable_ai_metrics: true
+        enable_latency_metrics: true
+        enable_request_metrics: true
+        enable_consumer_attribute: true

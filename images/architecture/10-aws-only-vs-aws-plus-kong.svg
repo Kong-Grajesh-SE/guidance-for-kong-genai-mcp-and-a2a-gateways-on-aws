@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 640" width="1240" height="640" role="img" aria-labelledby="t d" font-family="Helvetica, Arial, sans-serif">
-<title id="t">AWS-only GenAI stack compared with AWS plus Kong</title><desc id="d">Left: three apps or agents each integrate separately with Bedrock, AgentCore and tools, each handling its own auth, limits and logging. Right: the same apps call one Kong data plane on EKS behind an NLB; Kong applies shared policy and calls the same AWS services using an IAM role; Konnect manages Kong configuration.</desc>
+<title id="t">AWS-only GenAI stack compared with AWS plus Kong</title><desc id="d">Left: three apps or agents each integrate separately with Bedrock, AgentCore and tools, each handling its own auth, limits and logging. Right: the same apps call one Kong AI Gateway data plane on Amazon ECS with AWS Fargate behind an NLB; Kong applies shared policy and calls the same AWS services by signing with its IAM task role; Konnect manages Kong configuration.</desc>
 <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#333"/></marker></defs>
 <rect width="1240" height="640" fill="#FFFFFF"/>
 <text x="620" y="36" text-anchor="middle" font-size="20" fill="#1D1F24" font-weight="bold">Same AWS services, two ways to connect to them</text>
@@ -54,7 +54,7 @@
 <line x1="800" y1="347" x2="830" y2="245" stroke="#333" stroke-width="1.6" marker-end="url(#a)"/>
 <rect x="950" y="170" width="130" height="150" rx="8" fill="#E8F5EE" stroke="#1B7A4B" stroke-width="1.5"/>
 <text x="1015.0" y="206.7" text-anchor="middle" font-size="12" font-weight="bold" fill="#1D1F24">Kong data plane</text>
-<text x="1015.0" y="223.7" text-anchor="middle" font-size="12" font-weight="bold" fill="#1D1F24">on EKS</text>
+<text x="1015.0" y="223.7" text-anchor="middle" font-size="12" font-weight="bold" fill="#1D1F24">on ECS Fargate</text>
 <text x="1015.0" y="240.7" text-anchor="middle" font-size="12" font-weight="normal" fill="#1D1F24"></text>
 <text x="1015.0" y="257.7" text-anchor="middle" font-size="12" font-weight="normal" fill="#1D1F24">auth, token limits,</text>
 <text x="1015.0" y="274.7" text-anchor="middle" font-size="12" font-weight="normal" fill="#1D1F24">guardrails, A2A/MCP,</text>
@@ -62,7 +62,7 @@
 <line x1="930" y1="245" x2="950" y2="245" stroke="#333" stroke-width="1.6" marker-end="url(#a)"/>
 <line x1="1085" y1="125" x2="1035" y2="170" stroke="#333" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#a)"/>
 <text x="1062" y="150" text-anchor="start" font-size="12" fill="#444">config</text>
-<text x="1100" y="350" text-anchor="middle" font-size="12" fill="#C76E00" font-weight="bold">IAM role via Pod Identity</text>
+<text x="1100" y="350" text-anchor="middle" font-size="12" fill="#C76E00" font-weight="bold">IAM task role (SigV4)</text>
 <rect x="665" y="400" width="165" height="60" rx="8" fill="#FFF4E5" stroke="#C76E00" stroke-width="1.5"/>
 <text x="747.5" y="425.55" text-anchor="middle" font-size="13" font-weight="bold" fill="#1D1F24">Amazon Bedrock</text>
 <text x="747.5" y="443.55" text-anchor="middle" font-size="13" font-weight="normal" fill="#1D1F24">+ Guardrails</text>

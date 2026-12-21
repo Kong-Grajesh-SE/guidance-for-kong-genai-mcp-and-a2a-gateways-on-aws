@@ -1,10 +1,10 @@
-# Step 1: Build the AWS foundation (EKS, load balancing, domain and TLS)
+# Step 1: Build the AWS foundation (network, ECS cluster, domain and TLS)
 
-[← README](README.md) · **Step 1** · [Step 2 →](2-kong-konnect-data-plane.md)
+[← README](README.md) · **Step 1** · [Step 2 →](2-ai-gateway-on-fargate.md)
 
 ## Why this step
 
-Kong's gateway has to run somewhere, and in this guide that place is your own AWS account. Running it on Amazon EKS means every AI request stays inside infrastructure you control, IAM governs it, and your existing AWS tooling can see it. Kong doesn't get its own island.
+Kong AI Gateway runs in your own AWS account, so every model, tool and agent call stays on infrastructure you control and IAM governs it. In this guide it runs on **Amazon ECS with AWS Fargate**: no servers or Kubernetes cluster to manage, just containers with an IAM role.
 
 This step builds only AWS resources. Nothing Kong-specific exists yet.
 
@@ -12,127 +12,60 @@ This step builds only AWS resources. Nothing Kong-specific exists yet.
 
 | You create | What it is for |
 |---|---|
-| An **EKS cluster** (`kong314`, one `c5.xlarge` node, `us-west-2`) | The Kubernetes environment where Kong's data plane will run in Step 2. |
-| The **EKS Pod Identity agent** add-on | Lets individual pods get IAM permissions without long-lived access keys. Kong uses this in Step 2 to call Bedrock, AgentCore and Secrets Manager. |
-| The **AWS Load Balancer Controller** | Watches Kubernetes for services that ask for a load balancer and creates a real AWS NLB for them. |
-| A **domain registered in Route 53** | Gives the gateway a stable public name. Optional if you already have a domain in Route 53. |
-| A **wildcard ACM certificate**, validated through DNS | Lets the NLB terminate HTTPS, so traffic to Kong is encrypted using a certificate AWS manages and renews. |
+| A **VPC** with public and private subnets in two Availability Zones, and one NAT gateway | The load balancer sits in the public subnets. Kong's tasks run in the private subnets with no public IP and reach Konnect and AWS APIs through the NAT gateway. |
+| An **ECS cluster** (`kong-aigw`) with Container Insights | Where the Kong AI Gateway data plane runs as a Fargate service in Step 2. |
+| A **domain in Route 53** | Gives the gateway a stable public name. Optional if you already have one. |
+| A **wildcard ACM certificate** | Lets the load balancer terminate HTTPS with a certificate AWS manages and renews. CloudFormation validates it through Route 53 for you. |
+
+The network, cluster and certificate come from one CloudFormation template, [`infra/01-foundation.yaml`](infra/01-foundation.yaml), so you can read every resource and delete them all in one command.
 
 ## Before you start
 
-- AWS CLI configured for an account where you can create EKS clusters, IAM policies **and roles**, Route 53 domains and ACM certificates. A role without IAM write access (some "PowerUser" roles) fails at the first `create-policy`.
-- `eksctl`, `kubectl`, `helm`, `jq` and `curl` installed (see the [Prerequisites](README.md#prerequisites) table).
-- Your AWS account ID, which you'll need in place of `<YOUR_AWS_ACCOUNT_ID>`.
-- Optional: `export AWS_PAGER=""`, so AWS CLI output prints straight to the terminal instead of opening a pager.
+- AWS CLI v2 configured for an account where you can create VPCs, ECS clusters, IAM roles, CloudFormation stacks, Route 53 records and ACM certificates.
+- `jq`, `curl` and `openssl` installed (see the [Prerequisites](README.md#prerequisites) table).
+- Optional: `export AWS_PAGER=""`, so AWS CLI output prints straight to the terminal.
 
-> **Read before you copy.** The commands below use the names `kong314`, `us-west-2` and `kong-aws-ai-guidance.com` as written. If you change any of them, change them in every later command too.
->
-> **Shared AWS account?** IAM policy names are global to the account. If `create-policy` fails with `EntityAlreadyExists`, someone already created a policy with that name, and it may be an outdated version. Add a suffix such as `-kong314` to the policy name, and use the same name in the `--permission-policy-arns` value and in [Clean up](README.md#clean-up).
+> **Keep one terminal.** Every step exports variables that later steps use. If you open a new terminal, re-export them (each step's "Before you start" lists what it needs).
+
+Set the names this guide uses. Keep them, or change them here once:
+
+```bash
+export AWS_REGION=us-west-2
+export PROJECT=kong-aigw
+export WORKDIR=$HOME/kong-aws-guide      # private files (certificate key, client secret) live here, outside the repo
+mkdir -p $WORKDIR && chmod 700 $WORKDIR
+```
 
 ---
 
-# AWS and EKS
+## Domain and hosted zone
 
-## EKS Cluster Creation
-
-Create the **EKS Cluster** with:
-```
-eksctl create cluster --name kong314 --version 1.35 --region us-west-2 --nodegroup-name kong-node --node-type c5.xlarge --nodes 1
-```
-
-Please check all [AWS Instances Types available](https://aws.amazon.com/ec2/instance-types/). Also, check the command accordingly if you want to create your cluster in a different region or name it differently.
-
-#### Pod Identity
-
-The **EKS Pod Identity AddOn** allows the **AWS Load Balancer Controller** to provision new Load Balancers
-
-```
-eksctl create addon --cluster kong314 \
-  --region us-west-2 \
-  --name eks-pod-identity-agent
-```
-
-## AWS Load Balancer Controller
-
-Install the **AWS Load Balancer Controller** to expose the **Kong AI Gateway Data Plane** with an **AWS NLB (Network Load Balancer)** instance. To learn mode about the **AWS Load Balancer Controller** read its [documentation](https://kubernetes-sigs.github.io/aws-load-balancer-controller/latest/)
-
-#### Create the IAM Policy for the Controller
-
-```
-curl -O https://raw.githubusercontent.com/kubernetes-sigs/aws-load-balancer-controller/v3.2.2/docs/install/iam_policy.json
-```
-
-```
-aws iam create-policy \
-    --policy-name AWSLoadBalancerControllerIAMPolicy \
-    --policy-document file://iam_policy.json
-```
-
-#### Install AWS Load Balancer Controller
-
-Use your AWS account to create the **Pod Identity** association and install the **Load Balancer Controller**. First add the AWS EKS Helm chart repository:
-
-```
-helm repo add eks https://aws.github.io/eks-charts
-helm repo update eks
-```
-
-```
-eksctl create podidentityassociation \
-    --cluster kong314 \
-    --region us-west-2 \
-    --namespace kube-system \
-    --service-account-name aws-load-balancer-controller \
-    --role-name AWSLoadBalancerControllerIAMRole-kong314 \
-    --permission-policy-arns arn:aws:iam::<YOUR_AWS_ACCOUNT_ID>:policy/AWSLoadBalancerControllerIAMPolicy
-```
-
-```
-helm install aws-load-balancer-controller eks/aws-load-balancer-controller -n kube-system \
-  --set clusterName=kong314 \
-  --set region=us-west-2 \
-  --set serviceAccount.create=true \
-  --set serviceAccount.name=aws-load-balancer-controller
-```
-
-> **Checkpoint.** At this point the cluster exists and the Load Balancer Controller is installed in `kube-system`. Check with `kubectl -n kube-system get deployment aws-load-balancer-controller`, or with `k9s` (see Prerequisites): open the `kube-system` namespace and look for `aws-load-balancer-controller` pods in the Running state.
-
-## Amazon Route53 Public Domain
-
-The AI Agents will consume **Kong AI Gateway**, over a public AWS NLB (Network Load Balancer), using HTTP/S. The instructions below describe how to prepare your AWS environment to expose the NLB in a Public Domain.
-
-Make sure you have a Registered Domain, so we can issue a Digital Certificate to be used by the NLB. If you don't have one you can follow the instructions presented in this section.
+The gateway is published as `https://kong-dp.<your domain>`. You need a domain with a **public** hosted zone in Route 53.
 
 ### Using a domain you already have
 
-If you already have a domain with a **public** hosted zone in Route 53, skip the registration commands below: set `AWS_DOMAIN` to it and continue at [AWS Certificate Manager](#aws-certificate-manager). First check that the internet actually reaches that zone, because ACM validation silently waits forever otherwise:
+Set `AWS_DOMAIN` to it and check that the internet actually reaches that zone, because ACM validation waits forever otherwise:
 
-```
+```bash
 export AWS_DOMAIN=<your domain>
+export HOSTED_ZONE_ID=$(aws route53 list-hosted-zones \
+  --query "HostedZones[?Name=='$AWS_DOMAIN.' && Config.PrivateZone==\`false\`].Id" \
+  --output text | cut -d'/' -f3)
+echo $HOSTED_ZONE_ID
+
 dig NS $AWS_DOMAIN @8.8.8.8 +short
-aws route53 get-hosted-zone --id $(aws route53 list-hosted-zones \
-  --query "HostedZones[?Name=='$AWS_DOMAIN.'].Id" --output text | cut -d'/' -f3) \
-  --query "DelegationSet.NameServers" --output text
+aws route53 get-hosted-zone --id $HOSTED_ZONE_ID --query "DelegationSet.NameServers" --output text
 ```
 
-Both commands must list the same name servers. If `dig` returns nothing (`NXDOMAIN`), or different name servers, the domain isn't delegated to that zone (for example, an expired registration or a zone left over from an old setup). Fix the delegation at the registrar, or pick another domain.
+Both commands must list the same name servers. If `dig` returns nothing, or different name servers, the domain isn't delegated to that zone. Fix the delegation at the registrar, or pick another domain.
 
 ### Registering a new domain
 
-Set the environment variable with the Domain to be register
-```
+Route 53 can register a domain and create its hosted zone in one call. The Route 53 Domains API exists only in `us-east-1`. Replace the contact fields with your own.
+
+```bash
 export AWS_DOMAIN=kong-aws-ai-guidance.com
-```
 
-**AWS Route 53** acts as the Registrar. Register the Domain with the following command which is responsible for:
-* Register the domain with a registrar
-* Create a hosted zone automatically
-* Set the NS records: the auto-created hosted zone's NS records are automatically set as the authoritative nameservers at the registrar level. This is the key part that makes the domain publicly resolvable.
-* Add SOA and NS records to the hosted zone: The hosted zone starts with just those two default record sets.
-
-Update ``contact`` parameters accordingly. **Amazon Route53** is a global service, however its API is avaiable in ``us-east-1`` region only.
-
-```
 aws route53domains register-domain \
   --domain-name $AWS_DOMAIN \
   --duration-in-years 1 \
@@ -146,120 +79,84 @@ aws route53domains register-domain \
   --region us-east-1
 ```
 
-Check the Domain Registration status. Wait until it's been successfully registered.
+Wait until the registration succeeds (this can take from minutes to hours):
 
-```
-export OPERATION_ID=$(aws route53domains list-operations \
-  --region us-east-1 \
-  --query "Operations[?DomainName=='$AWS_DOMAIN'].{ID:OperationId,Type:Type,Status:Status}" | jq -r '.[0].ID')
-```
-```
-aws route53domains get-operation-detail \
-  --operation-id $OPERATION_ID \
-  --region us-east-1 | jq -r '.Status'
+```bash
+export OPERATION_ID=$(aws route53domains list-operations --region us-east-1 \
+  --query "Operations[?DomainName=='$AWS_DOMAIN'] | [0].OperationId" --output text)
+aws route53domains get-operation-detail --operation-id $OPERATION_ID \
+  --region us-east-1 --query Status --output text
 ```
 
-## AWS Certificate Manager
+When it prints `SUCCESSFUL`, get the hosted zone Route 53 created:
 
-Issue a Digital Certificate for the Domain with **AWS Certificate Manager (ACM)**. The Digital Certificate will be used during the Kong AI Gateway Data Plane deployment time. It will be attached to the NLB provisioned alongside the Data Plane deployment.
-
-```
-export CERTIFICATE_ARN=$(aws acm request-certificate \
-  --domain-name "*.${AWS_DOMAIN}" \
-  --validation-method DNS \
-  --region us-west-2 \
-  --query CertificateArn --output text)
-echo $CERTIFICATE_ARN
-```
-
-This keeps the ARN of the certificate you just requested. Looking it up later by domain name returns several ARNs if an older request for the same name exists.
-
-#### Update the Route 53 Domain
-
-You need to update the Route 53 domain with the CNAME Record Name and Record Value that AWS ACM generated for DNS validation of your certificate. ACM can take a few seconds to generate them, so if the next commands print empty values, wait and re-run them.
-
-Get both CNAME Record Name and Record Value:
-```
-export RESOURCE_RECORD_NAME=$(aws acm describe-certificate \
-  --certificate-arn $CERTIFICATE_ARN \
-  --query "Certificate.DomainValidationOptions" \
-  --region us-west-2 | jq -r '.[].ResourceRecord.Name')
-```
-
-```
-export RESOURCE_RECORD_VALUE=$(aws acm describe-certificate \
-  --certificate-arn $CERTIFICATE_ARN \
-  --query "Certificate.DomainValidationOptions" \
-  --region us-west-2 | jq -r '.[].ResourceRecord.Value')
-```
-
-Get the Hosted Zone Id:
-```
+```bash
 export HOSTED_ZONE_ID=$(aws route53 list-hosted-zones \
-  --query "HostedZones[?Name=='$AWS_DOMAIN.'].Id" | jq -r '.[]' | cut -d'/' -f3)
+  --query "HostedZones[?Name=='$AWS_DOMAIN.'].Id" --output text | cut -d'/' -f3)
+echo $HOSTED_ZONE_ID
 ```
 
-Update the Route 53 Domain
-```
-aws route53 change-resource-record-sets \
-  --hosted-zone-id $HOSTED_ZONE_ID \
-  --change-batch '{
-    "Changes": [{
-      "Action": "UPSERT",
-      "ResourceRecordSet": {
-        "Name": "'"$RESOURCE_RECORD_NAME"'",
-        "Type": "CNAME",
-        "TTL": 300,
-        "ResourceRecords": [{"Value": "'"$RESOURCE_RECORD_VALUE"'"}]
-      }
-    }]
-  }'
+---
+
+## Deploy the foundation stack
+
+```bash
+aws cloudformation deploy \
+  --region $AWS_REGION \
+  --stack-name $PROJECT-foundation \
+  --template-file infra/01-foundation.yaml \
+  --parameter-overrides \
+      ProjectName=$PROJECT \
+      DomainName=$AWS_DOMAIN \
+      HostedZoneId=$HOSTED_ZONE_ID
 ```
 
-`UPSERT` creates the record, or updates it if you re-run the command.
+Run it from the root of this repo. It takes about 5 minutes, most of it waiting for the NAT gateway and for ACM to issue the certificate. CloudFormation writes the ACM validation record into your hosted zone itself, so there's no CNAME to copy.
 
-To check that public DNS can see the record (this is what ACM checks):
-```
-dig +short CNAME $RESOURCE_RECORD_NAME @8.8.8.8
-```
+Save the outputs. Step 2 uses all of them:
 
-Make sure the Digital Certificate has been issued with:
-```
-aws acm describe-certificate --certificate-arn $CERTIFICATE_ARN \
-  --region us-west-2 --query Certificate.Status --output text
-```
-
-You should see:
-```
-ISSUED
-```
-
-You add the CNAME into **Route 53** because **ACM** needs proof that you control the domain. The CNAME record is a verification token, not part of your app's DNS. When you request a certificate in AWS Certificate Manager (ACM), it generates something like:
-
-```
-Name:  _abc123.<YOUR_DOMAIN>
-Value: _xyz456.acm-validations.aws
-Type:  CNAME
+```bash
+stack_output() {
+  aws cloudformation describe-stacks --region $AWS_REGION --stack-name $1 \
+    --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
+}
+export VPC_ID=$(stack_output $PROJECT-foundation VpcId)
+export PUBLIC_SUBNETS=$(stack_output $PROJECT-foundation PublicSubnets)
+export PRIVATE_SUBNETS=$(stack_output $PROJECT-foundation PrivateSubnets)
+export ECS_CLUSTER=$(stack_output $PROJECT-foundation ClusterName)
+export CERTIFICATE_ARN=$(stack_output $PROJECT-foundation CertificateArn)
+env | grep -E '^(VPC_ID|PUBLIC_SUBNETS|PRIVATE_SUBNETS|ECS_CLUSTER|CERTIFICATE_ARN)='
 ```
 
-That's what you retrieved using the ``acm describe-certificate`` commands.
-
-**AWS Route 53** is the DNS Authority. Adding this entry to **Route 53** allows **ACM**, acting like a DNS client and querying **Route 53** using the ``Name`` of the CNAME entry, to verify if you actually control ``<YOUR_DOMAIN>``.
+All five should have values.
 
 ---
 
 ## Verify
 
-You're done with Step 1 when the certificate status command above prints `ISSUED`. That one check confirms the whole chain: the domain is registered, Route 53 is authoritative for it, the validation CNAME is in place, and ACM trusts it.
+```bash
+aws acm describe-certificate --region $AWS_REGION --certificate-arn $CERTIFICATE_ARN \
+  --query Certificate.Status --output text
+aws ecs describe-clusters --region $AWS_REGION --clusters $ECS_CLUSTER \
+  --query "clusters[0].status" --output text
+```
 
-Keep this terminal open. Step 2 uses the `AWS_DOMAIN`, `CERTIFICATE_ARN` and `HOSTED_ZONE_ID` variables you exported here.
+You should see `ISSUED` and `ACTIVE`. That proves the domain is delegated to your hosted zone, ACM trusts it, and the cluster is ready for Kong.
 
 ## Common problems
 
-- **The certificate stays `PENDING_VALIDATION`.** ACM can't see the CNAME yet. Check that the domain registration operation has finished (the `get-operation-detail` command), that the CNAME was created in the right hosted zone, and that the domain is delegated to that zone (the `dig NS` check under [Using a domain you already have](#using-a-domain-you-already-have)). `dig +short CNAME $RESOURCE_RECORD_NAME @8.8.8.8` must return the validation value.
-- **`helm install` says it can't find the `eks` repository.** Run the `helm repo add eks ...` command above first.
-- **`create-policy` fails with `EntityAlreadyExists`.** The policy name is taken in this account. Use a suffixed name (see the note at the top).
-- **Route 53 domain commands fail in `us-west-2`.** The Route 53 Domains API is only available in `us-east-1`, which is why those commands pass `--region us-east-1`, while ACM and EKS use `us-west-2`.
-- **More:** see [docs/troubleshooting.md](docs/troubleshooting.md#step-1-eks-and-networking).
+- **The stack sits on `Certificate` for more than 15 minutes, then rolls back.** ACM can't see the validation record. The domain isn't delegated to `HOSTED_ZONE_ID` (re-run the `dig NS` check), the registration hasn't finished, or `HOSTED_ZONE_ID` points at a private zone. Fix it, delete the rolled-back stack (`aws cloudformation delete-stack --stack-name $PROJECT-foundation`) and deploy again.
+- **`HOSTED_ZONE_ID` holds two IDs.** You have two public zones with the same name, usually one left over from an earlier setup. Use the one whose name servers match `dig NS`.
+- **`aws cloudformation deploy` says the template file doesn't exist.** Run it from the root of this repo.
+- **Route 53 Domains commands fail in `us-west-2`.** That API exists only in `us-east-1`, which is why those commands pass `--region us-east-1`.
+- **More:** see [docs/troubleshooting.md](docs/troubleshooting.md#step-1-aws-foundation).
 
-[← README](README.md) · **Step 1** · [Step 2 →](2-kong-konnect-data-plane.md)
+## Tearing this step down
+
+Delete the stack after Step 2's stack is gone (see [docs/teardown.md](docs/teardown.md)):
+
+```bash
+aws cloudformation delete-stack --region $AWS_REGION --stack-name $PROJECT-foundation
+```
+
+[← README](README.md) · **Step 1** · [Step 2 →](2-ai-gateway-on-fargate.md)
