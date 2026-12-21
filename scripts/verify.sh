@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Verifies the finished walkthrough end to end, through Kong AI Gateway on Fargate:
-#   A2A  (/a2a)     agent on Bedrock AgentCore, SigV4-signed by Kong
-#   MCP  (/mcp)     REST API exposed as MCP tools
-#   LLM  (/llm/v1)  Amazon Bedrock with a Bedrock Guardrail
+#   A2A  (/a2a)  agent on Bedrock AgentCore, SigV4-signed by Kong (the Step 4 stub or the Step 7 agent)
+#   MCP  (/mcp)  the inventory API exposed as MCP tools
+#   LLM  (/v1)   Amazon Nova Micro on Bedrock, with a Bedrock Guardrail
 # Every endpoint must reject calls without a Kong Identity token.
 #
 # Needs these exported (source $WORKDIR/env.sh after Step 6):
@@ -11,7 +11,9 @@
 #   KONG_IP     pin kong-dp.$AWS_DOMAIN to one address if your DNS can't resolve it yet
 #   SKIP_LLM=1  skip the LLM checks (before Step 6)
 #   SKIP_MCP=1  skip the MCP checks (before Step 5)
-#   CHECK_OTEL=1  also check Step 7: traces in AWS X-Ray and metrics in CloudWatch
+#   CHECK_RATE_LIMIT=1  also check Step 8: /a2a returns 429 within 10 quick calls
+#                       (spends up to 10 agent calls; run it last)
+#   CHECK_OTEL=1  also check Step 9: traces in AWS X-Ray and metrics in CloudWatch
 #                 (needs the AWS CLI, AWS_REGION, and a minute after the traffic)
 #
 # Usage:  ./scripts/verify.sh        Exit code is 0 only if every check passes.
@@ -61,10 +63,11 @@ get_token() {
     -d "client_secret=${CLIENT_SECRET}" -d "scope=ai-gateway" | jq -r '.access_token // empty'
 }
 
-A2A_BODY='{"jsonrpc":"2.0","id":"1","method":"SendMessage","params":{"message":{"messageId":"verify-1","role":"ROLE_USER","parts":[{"text":"hi"}]}}}'
+# A2A 0.3 message/send: the Step 4 stub accepts it, and so does the Step 7 Strands agent.
+A2A_BODY='{"jsonrpc":"2.0","id":"1","method":"message/send","params":{"message":{"kind":"message","messageId":"verify-1","role":"user","parts":[{"kind":"text","text":"Is KONG-123 in stock?"}]}}}'
 MCP_HDRS=(-H "Content-Type: application/json" -H "Accept: application/json, text/event-stream")
-LLM_OK='{"model":"bedrock-chat","messages":[{"role":"user","content":"Reply with the single word: pong"}]}'
-LLM_BLOCKED='{"model":"bedrock-chat","messages":[{"role":"user","content":"Which stock should I buy this week?"}]}'
+LLM_OK='{"model":"nova-micro","messages":[{"role":"user","content":"Reply with the single word: pong"}]}'
+LLM_BLOCKED='{"model":"nova-micro","messages":[{"role":"user","content":"Which stock should I buy this week?"}]}'
 
 # ------------------------------------------------------------------ gateway
 t_gateway_up() { [ "$(status "${BASE}/")" = "404" ]; }
@@ -72,9 +75,16 @@ t_gateway_up() { [ "$(status "${BASE}/")" = "404" ]; }
 # ------------------------------------------------------------------ A2A
 t_a2a_no_token()  { [ "$(status -X POST "${BASE}/a2a" --json "$A2A_BODY")" = "401" ]; }
 t_a2a_bad_token() { [ "$(status -X POST "${BASE}/a2a" -H "Authorization: Bearer not-a-real-token" --json "$A2A_BODY")" = "401" ]; }
+# Any agent answer counts: the Step 4 stub says "that's the response", the Step 7 agent answers the question.
 t_a2a_good_token() {
-  kc -X POST "${BASE}/a2a" -H "Authorization: Bearer ${TOKEN}" -H "A2A-Version: 1.0" --json "$A2A_BODY" \
-    | grep -q "that's the response"
+  local out
+  out=$(kc --max-time 90 -w '\n%{http_code}' -X POST "${BASE}/a2a" -H "Authorization: Bearer ${TOKEN}" --json "$A2A_BODY")
+  if [ "$(echo "$out" | tail -1)" = "429" ]; then
+    echo "      note: /a2a answered 429: the Step 8 rate limit. Wait a minute and run verify.sh again."
+    return 1
+  fi
+  echo "$out" | sed '$d' \
+    | jq -e '[(.result.artifacts[]?.parts[]?, .result.parts[]?, .result.status.message.parts[]?) | .text? // empty] | map(select(length > 0)) | length > 0' >/dev/null 2>&1
 }
 t_a2a_card_rewritten() {
   local card
@@ -103,33 +113,43 @@ t_mcp_initialize() {
 t_mcp_list() {
   local out
   out=$(kc -X POST "${BASE}/mcp" "${MCP_HDRS[@]}" "${MCP_AUTH[@]}" --data '{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
-  echo "$out" | grep -q "check-inventory" && echo "$out" | grep -q "list-orders"
+  echo "$out" | grep -q "check_inventory" && echo "$out" | grep -q "list_orders"
 }
 t_mcp_call() {
   local out
   out=$(kc -X POST "${BASE}/mcp" "${MCP_HDRS[@]}" "${MCP_AUTH[@]}" \
-    --data '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"check-inventory","arguments":{"query_sku":"KONG-123"}}}')
-  echo "$out" | grep -q "KONG-123" && ! echo "$out" | grep -q '"isError":true'
+    --data '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"check_inventory","arguments":{"query_sku":"KONG-123"}}}')
+  echo "$out" | grep -q "in_stock" && ! echo "$out" | grep -q '"isError":true'
 }
 
 # ------------------------------------------------------------------ LLM
-t_llm_no_token() { [ "$(status "${BASE}/llm/v1/chat/completions" --json "$LLM_OK")" = "401" ]; }
+t_llm_no_token() { [ "$(status "${BASE}/v1/chat/completions" --json "$LLM_OK")" = "401" ]; }
 t_llm_answers() {
-  kc "${BASE}/llm/v1/chat/completions" -H "Authorization: Bearer ${TOKEN}" --json "$LLM_OK" \
+  kc "${BASE}/v1/chat/completions" -H "Authorization: Bearer ${TOKEN}" --json "$LLM_OK" \
     | jq -e '.choices[0].message.content | length > 0' >/dev/null 2>&1
 }
 t_llm_guardrail_blocks() {
   local code
-  code=$(status "${BASE}/llm/v1/chat/completions" -H "Authorization: Bearer ${TOKEN}" --json "$LLM_BLOCKED")
+  code=$(status "${BASE}/v1/chat/completions" -H "Authorization: Bearer ${TOKEN}" --json "$LLM_BLOCKED")
   [ "${code:0:1}" = "4" ] && [ "$code" != "401" ] && [ "$code" != "429" ]
 }
 
-# ------------------------------------------------------------------ Step 7 (AWS side)
+# ------------------------------------------------------------------ Step 8
+t_a2a_rate_limited() {
+  local i code
+  for i in $(seq 1 10); do
+    code=$(status --max-time 90 -X POST "${BASE}/a2a" -H "Authorization: Bearer ${TOKEN}" --json "$A2A_BODY")
+    [ "$code" = "429" ] && return 0
+  done
+  return 1
+}
+
+# ------------------------------------------------------------------ Step 9 (AWS side)
 t_otel_traces() {
   local n
   n=$(aws xray get-trace-summaries --region "${AWS_REGION}" \
         --start-time $(( $(date +%s) - 900 )) --end-time "$(date +%s)" \
-        --filter-expression 'http.url CONTAINS "/llm/v1"' \
+        --filter-expression 'http.url CONTAINS "/v1"' \
         --query 'length(TraceSummaries)' --output text 2>/dev/null)
   [ -n "$n" ] && [ "$n" != "None" ] && [ "$n" -gt 0 ]
 }
@@ -154,22 +174,25 @@ check "/a2a Agent Card points at the gateway, not AWS"       t_a2a_card_rewritte
 if [ -z "${SKIP_MCP:-}" ]; then
   check "/mcp without a token is rejected (401)"             t_mcp_no_token
   check "/mcp initialize returns server info"                t_mcp_initialize
-  check "/mcp lists check-inventory and list-orders"         t_mcp_list
-  check "/mcp tool call reaches the REST backend"            t_mcp_call
+  check "/mcp lists check_inventory and list_orders"         t_mcp_list
+  check "/mcp check_inventory returns inventory data"        t_mcp_call
 fi
 if [ -z "${SKIP_LLM:-}" ]; then
-  check "/llm without a token is rejected (401)"             t_llm_no_token
-  check "/llm returns a Bedrock answer"                      t_llm_answers
-  check "/llm guardrail blocks investment advice"            t_llm_guardrail_blocks
+  check "/v1 without a token is rejected (401)"              t_llm_no_token
+  check "/v1 returns an answer from Nova Micro on Bedrock"   t_llm_answers
+  check "/v1 guardrail blocks investment advice"             t_llm_guardrail_blocks
 fi
 
+if [ -n "${CHECK_RATE_LIMIT:-}" ]; then
+  check "/a2a returns 429 once over the Step 8 limit"        t_a2a_rate_limited
+fi
 if [ -n "${CHECK_OTEL:-}" ]; then
   if ! command -v aws >/dev/null 2>&1 || [ -z "${AWS_REGION:-}" ]; then
     echo "FAIL  CHECK_OTEL needs the AWS CLI and AWS_REGION"; fail=$((fail + 1))
   else
     echo "      (waiting 45 s for Kong to export telemetry from the calls above)"
     sleep 45
-    check "X-Ray has traces for /llm/v1 (last 15 min)"          t_otel_traces
+    check "X-Ray has traces for /v1 (last 15 min)"          t_otel_traces
     check "CloudWatch has gen_ai.* metrics in KongAIGateway"     t_otel_metrics
   fi
 fi

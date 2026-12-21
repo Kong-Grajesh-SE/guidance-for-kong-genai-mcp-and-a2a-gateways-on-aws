@@ -1,40 +1,53 @@
 # Step 3 (part 2): make the gateway trust Kong Identity, and name the caller.
 #
-# The auth strategy validates bearer tokens (signature, expiry, issuer and
-# audience) against Kong Identity's published keys. Steps 4 to 6 attach it to
-# every agent, MCP server and model, so nothing on the gateway is reachable
-# without a token. The client_id claim maps each token to an AI Consumer, which
-# is how analytics and limits in Konnect know who is calling.
+# The auth strategy asks Kong Identity "is this token active?" (OAuth2 token
+# introspection) on each request, caching the answer. Steps 4 to 6 attach it
+# to the agent, the MCP server and the model, so nothing on the gateway is
+# reachable without a token. This introspection setup is the one tested end to
+# end on Kong AI Gateway 2.3.1 (EKS version of this guide).
 #
-# Needs:  KONG_IDENTITY_ISSUER     issuer URL of the kong-aws-authz auth server
-#         KONG_IDENTITY_CLIENT_ID  ID of the demo-agent client
-#         KONG_OIDC_CACHE_SALT     any random string (openssl rand -hex 16)
+# The client_id in the introspection result maps the caller to an AI Consumer,
+# so Konnect analytics and limits can name it. consumer_optional keeps a valid
+# token working even if that mapping finds no consumer.
+#
+# Needs:  KONG_IDENTITY_ISSUER             issuer URL of the kong-aws-authz auth server
+#         KONG_IDENTITY_INTROSPECTION_URL  $KONG_IDENTITY_ISSUER/introspect
+#         KONG_IDENTITY_CLIENT_ID          ID of the demo-agent client
+#         KONG_IDENTITY_CLIENT_SECRET      its secret (write-only in Konnect)
+#         KONG_OIDC_CACHE_SALT             any random string (openssl rand -hex 16)
 #
 # Apply (with the earlier files):
 #   kongctl apply -f config/kongctl/02-ai-gateway.yaml \
-#                 -f config/kongctl/03b-auth-strategy.yaml --pat $PAT
+#                 -f config/kongctl/03b-auth-strategy.yaml --auto-approve
 
 _defaults:
   kongctl:
     namespace: kong-aws-guidance
 
 ai_gateway_auth_strategies:
-  - ref: kong-identity
-    ai_gateway: !ref kong-aws
-    name: kong-identity
-    display_name: Kong Identity (OAuth2 client credentials)
+  - ref: kong-identity-oidc
+    ai_gateway: !ref kong-aws-ai
+    name: kong-identity-oidc
+    display_name: Kong Identity (OAuth2 introspection)
     type: openid-connect
     config:
       issuer: !env KONG_IDENTITY_ISSUER
-      auth_methods: [bearer]
-      audience_required: [kong-aws-ai-gateway]
+      client_id:
+        - !env KONG_IDENTITY_CLIENT_ID
+      client_secret:
+        - !secret {source: !env KONG_IDENTITY_CLIENT_SECRET}
+      auth_methods:
+        - introspection
+      introspection_endpoint: !env KONG_IDENTITY_INTROSPECTION_URL
+      ssl_verify: true
+      cache_tokens_salt: !env KONG_OIDC_CACHE_SALT
       consumer_by: [custom_id]
       consumer_claims: [[client_id]]
-      cache_tokens_salt: !env KONG_OIDC_CACHE_SALT
+      consumer_optional: true
 
 ai_gateway_consumers:
   - ref: demo-agent
-    ai_gateway: !ref kong-aws
+    ai_gateway: !ref kong-aws-ai
     name: demo-agent
     display_name: Demo agent (Kong Identity client demo-agent)
     type: oauth

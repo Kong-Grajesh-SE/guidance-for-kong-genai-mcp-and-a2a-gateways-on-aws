@@ -51,8 +51,9 @@ Everything is declared in **kongctl** YAML files and applied to Konnect.
 4. **Identity.** Kong validates a **Kong Identity** token on every request and maps it to an AI Consumer. Requests without a valid token are rejected at the gateway.
 5. **LLM Gateway.** Model calls run the **Amazon Bedrock Guardrails** and token-limit policies. Kong then calls the **Amazon Bedrock** Converse API, signed with the task role.
 6. **Agent Gateway.** A2A calls are signed with the task role and forwarded to **Amazon Bedrock AgentCore Runtime**, which accepts only IAM-signed calls.
-7. **MCP Gateway.** MCP tool calls become REST calls to your APIs. In the guide that's a sidecar in the same task.
-8. **Observability.** Kong and AgentCore write logs to **Amazon CloudWatch**. Konnect records per-consumer analytics. Optionally, an **AWS Distro for OpenTelemetry** collector in each task sends Kong's GenAI traces to **AWS X-Ray** and its metrics to **CloudWatch**.
+7. **MCP Gateway.** MCP tool calls become REST calls to your APIs. In the guide that's an inventory API sidecar in the same task.
+8. **An agent that uses all three.** A Strands agent on AgentCore answers questions by calling the model and the MCP tools through Kong, with its Kong Identity secret in **AWS Secrets Manager**. A request limit on `/a2a` keeps a runaway caller from fanning out into unlimited model calls.
+9. **Observability.** Kong and AgentCore write logs to **Amazon CloudWatch**. Konnect records per-consumer analytics. Optionally, an **AWS Distro for OpenTelemetry** collector in each task sends Kong's GenAI traces to **AWS X-Ray** and its metrics to **CloudWatch**.
 
 ## Deploy the guidance
 
@@ -66,6 +67,8 @@ Follow the [README](../README.md):
 4. [Put an AgentCore agent behind the Agent Gateway](../4-a2a-agentcore.md), with SigV4.
 5. [Turn a REST API into MCP tools](../5-mcp-gateway.md).
 6. [Put Amazon Bedrock behind the LLM Gateway](../6-llm-gateway-bedrock.md), with Guardrails and token limits.
-7. Optional: [see Kong's AI traffic in AWS X-Ray and CloudWatch](../7-observability.md).
+7. [Connect the agent to the model and tools](../7-agent-model-tools.md).
+8. [Rate limit the agent](../8-rate-limit.md).
+9. Optional: [see Kong's AI traffic in AWS X-Ray and CloudWatch](../9-observability.md).
 
-Then run [`scripts/verify.sh`](../scripts/verify.sh), and see [docs/demo.md](demo.md) for a 7-minute walkthrough.
+Then run [`scripts/verify.sh`](../scripts/verify.sh), and see [docs/demo.md](demo.md) for a 8-minute walkthrough.

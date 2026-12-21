@@ -4,7 +4,7 @@ Back to the [README](../README.md).
 
 This page removes everything the guide creates, in a safe order: the Bedrock guardrail, the AgentCore runtime, the Konnect configuration, the Fargate stack, then the foundation stack. Run it from the root of this repo, section by section, and check each result before moving on.
 
-The ongoing costs are the NAT gateway, the NLB, the Fargate tasks and the AgentCore runtime. Removing the two CloudFormation stacks stops most of them.
+The ongoing costs are the NAT gateway, the NLB, the Fargate tasks and the AgentCore runtime, plus Bedrock tokens while the Step 7 agent runs. Removing the two CloudFormation stacks stops most of them.
 
 ## 0. Restore your session
 
@@ -42,6 +42,16 @@ aws logs delete-log-group --region $AWS_REGION --log-group-name /aws/bedrock-age
 
 The CDK bootstrap stack (`CDKToolkit`) stays in the account. Delete it only if nothing else uses CDK there.
 
+If you did Step 7, remove the agent's secret and its IAM policy now that no runtime uses them. Detach the policy from any role first, so the delete doesn't fail with `DeleteConflict`; the runtime's removal normally detaches it already:
+
+```bash
+for role in $(aws iam list-entities-for-policy --policy-arn $AGENT_SECRET_POLICY_ARN --query 'PolicyRoles[].RoleName' --output text); do
+  aws iam detach-role-policy --role-name $role --policy-arn $AGENT_SECRET_POLICY_ARN
+done
+aws iam delete-policy --policy-arn $AGENT_SECRET_POLICY_ARN
+aws secretsmanager delete-secret --region $AWS_REGION --secret-id $PROJECT/inventory-agent --force-delete-without-recovery
+```
+
 ## 3. Konnect: models, MCP server, agent, identity, AI Gateway (Steps 2 to 6)
 
 Preview, then delete everything the kongctl files declare:
@@ -50,7 +60,7 @@ Preview, then delete everything the kongctl files declare:
 FILES=(-f config/kongctl/02-ai-gateway.yaml -f config/kongctl/03a-kong-identity.yaml
        -f config/kongctl/03b-auth-strategy.yaml -f config/kongctl/04-a2a-agent.yaml
        -f config/kongctl/05-mcp-server.yaml -f config/kongctl/06-llm-bedrock.yaml
-       -f config/kongctl/07-observability.yaml)
+       -f config/kongctl/08-rate-limit.yaml -f config/kongctl/09-observability.yaml)
 kongctl delete "${FILES[@]}" --dry-run
 kongctl delete "${FILES[@]}" --auto-approve
 ```
@@ -64,7 +74,7 @@ kongctl get ai-gateways
 kongctl get identity auth-servers
 ```
 
-Neither should list `kong-aws` or `kong-aws-authz`.
+Neither should list `kong-aws-ai` or `kong-aws-authz`.
 
 ## 4. Kong AI Gateway on Fargate (Step 2)
 
@@ -76,7 +86,7 @@ aws secretsmanager delete-secret --region $AWS_REGION \
   --secret-id $PROJECT/dp-cluster-cert --force-delete-without-recovery
 ```
 
-This removes the ECS service and tasks, the NLB, the target group, the security groups, both IAM roles, the log group and the `kong-dp.<your domain>` record. If you did Step 7, it also removes the ADOT sidecar's IAM policy, the metrics log group and the CloudWatch dashboard. Metrics already in CloudWatch expire on their own, and X-Ray keeps traces for 30 days.
+This removes the ECS service and tasks, the NLB, the target group, the security groups, both IAM roles, the log group and the `kong-dp.<your domain>` record. If you did Step 9, it also removes the ADOT sidecar's IAM policy, the metrics log group and the CloudWatch dashboard. Metrics already in CloudWatch expire on their own, and X-Ray keeps traces for 30 days.
 
 ## 5. Foundation (Step 1)
 

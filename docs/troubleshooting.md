@@ -28,7 +28,7 @@ aws ecs describe-services --region $AWS_REGION --cluster $ECS_CLUSTER --services
 What Konnect thinks of the nodes:
 
 ```bash
-kongctl get ai-gateway nodes --gateway-name kong-aws
+kongctl get ai-gateway nodes --gateway-name kong-aws-ai
 ```
 
 ## Step 1: AWS foundation
@@ -112,7 +112,7 @@ curl --resolve kong-dp.$AWS_DOMAIN:443:$KONG_IP https://kong-dp.$AWS_DOMAIN
 
 ### `CLIENT_SECRET` is empty
 
-The capture file in `$WORKDIR/identity-secrets` has a different layout from the one the `jq` command in Step 3 expects. Open it and copy the secret yourself. If the folder is empty, the client already existed before the apply, so no secret was generated. Delete the client and apply again.
+The capture file in `$WORKDIR/identity-secrets` has a different layout from the one the `jq` command in Step 3 expects. Open it and copy the secret yourself. If the folder is empty, the client already existed before the apply, so no secret was generated. Delete the client and apply again, or create one with the Konnect API, as Step 3's fallback shows.
 
 ### The token request returns `invalid_client`
 
@@ -120,10 +120,12 @@ The client ID and secret don't match. Usually the secret is from an earlier clie
 
 ### Every call with a token returns `401`
 
-- **The token expired.** Tokens last 15 minutes.
-- **The token doesn't map to a consumer.** `KONG_IDENTITY_CLIENT_ID` must equal the token's `client_id` claim. Check with `echo $TOKEN | jwt decode -`. If you recreated the client, re-apply `03b-auth-strategy.yaml` with the new ID.
-- **The audience doesn't match.** The token's `aud` must contain `kong-aws-ai-gateway`, which is the auth server's `audience` and the strategy's `audience_required`.
-- **The issuer doesn't match.** `KONG_IDENTITY_ISSUER` must equal the token's `iss` exactly.
+The auth strategy introspects each token with Kong Identity, authenticating as the client in `KONG_IDENTITY_CLIENT_ID` and `KONG_IDENTITY_CLIENT_SECRET`.
+
+- **The token expired.** Tokens last 15 minutes. Introspect it by hand: `curl -s -X POST "$INTROSPECTION_URL" -d "token=$TOKEN" -u "$CLIENT_ID:$CLIENT_SECRET"` must return `"active": true`.
+- **The strategy's client secret is wrong.** If you recreated the client, its secret changed. Re-export `KONG_IDENTITY_CLIENT_ID` and `KONG_IDENTITY_CLIENT_SECRET`, then re-apply `03b-auth-strategy.yaml`. The secret is write-only, so kongctl only sends it when the strategy is created or when you select it for writing, for example `--write-secret kong-identity-oidc`.
+- **The issuer or introspection URL is wrong.** `KONG_IDENTITY_ISSUER` must equal the token's `iss`, and `KONG_IDENTITY_INTROSPECTION_URL` must be `$KONG_IDENTITY_ISSUER/introspect`.
+- **Kong's log mentions `ssl_verify` or a certificate.** The strategy sets `ssl_verify: true`, which the EKS version needed on a data plane that verifies upstream TLS. Leave it on.
 
 ## Step 4: A2A and AgentCore
 
@@ -162,7 +164,7 @@ Re-run the initialize commands. Sessions are encrypted with `MCP_SESSION_SECRET`
 
 ### `tools/call` returns `502`
 
-Kong couldn't reach the echo API. Check that the `echo-api` container is running in the task. Kong's log names the error.
+Kong couldn't reach the echo API. Check that the `inventory-api` container is running in the task. Kong's log names the error.
 
 ## Step 6: LLM Gateway
 
@@ -182,7 +184,46 @@ Check that `GUARDRAIL_ID` and `GUARDRAIL_VERSION` were set when you applied, and
 
 The policy counts per task (`local` strategy), and there are two tasks. See [known issues](known-issues.md).
 
-## Step 7: Observability
+## Step 7: Agent with model and tools
+
+### The agent's log shows timeouts or connection errors to the gateway
+
+AgentCore calls `https://kong-dp.<your domain>` from AWS-managed addresses. The NLB still allows only your IP. Deploy Step 2's stack with `AllowedIngressCidr=0.0.0.0/0`, as Step 7 shows.
+
+### `AccessDeniedException` from `GetSecretValue` in the agent's log
+
+The runtime's role can't read the secret. Check that `additionalPolicies` in `agentcore.json` lists the policy ARN, then run `agentcore deploy` again.
+
+### The answer is generic, or the numbers are made up
+
+The agent didn't reach the tools.
+
+- A `401` from `/mcp` or `/v1` in the agent's log means the secret holds the wrong client ID or secret. Update it with `put-secret-value`, then redeploy.
+- `Model produced invalid sequence as part of ToolUse` comes from Nova: it fails on tool names with hyphens. Keep the underscore names.
+
+### The agent works, but its calls don't show up in Kong's log
+
+Kong runs two tasks, so the agent's calls can land in either log stream. `aws logs tail /ecs/$PROJECT --log-stream-name-prefix kong` shows both.
+
+## Step 8: Rate limit
+
+### All requests to `/a2a` return `200`
+
+The policy didn't apply to `/a2a`.
+
+- Check that it exists: `kongctl get ai-gateway policies --gateway-name kong-aws-ai`.
+- Wait 10 seconds after applying, then send more than 6 requests: with two tasks, each counts 3.
+- If it still never triggers, the condition doesn't match. Attach the policy to the agent instead, as [Step 8's common problems](../8-rate-limit.md#common-problems) shows.
+
+### `/v1` or `/mcp` return `429` too
+
+The policy has no `condition`, so it covers the whole gateway. Re-apply `08-rate-limit.yaml` as written.
+
+### `verify.sh` fails the agent check with a note about `429`
+
+You ran it within a minute of other `/a2a` calls. Wait a minute.
+
+## Step 9: Observability
 
 ### No traces and no metrics
 
@@ -193,12 +234,12 @@ aws logs tail /ecs/$PROJECT --region $AWS_REGION --since 10m --log-stream-name-p
 ```
 
 - **`AccessDenied` for `xray:PutTraceSegments` or `logs:PutLogEvents`.** The stack update with `EnableObservability=true` didn't finish, so the policy isn't on the task role. Check the stack's events.
-- **The log is empty.** The running tasks predate the update. Check for three containers per task (Step 7 shows the command), or force a new deployment.
+- **The log is empty.** The running tasks predate the update. Check for three containers per task (Step 9 shows the command), or force a new deployment.
 - **The collector exits at start-up with a configuration error.** The `AOT_CONFIG_CONTENT` in the stack was edited and is no longer valid YAML.
 
 ### Kong logs errors sending to `localhost:4318`
 
-The OpenTelemetry policy is applied, but no collector is running. Turn observability back on in the stack, or remove the policy (see Step 7's teardown).
+The OpenTelemetry policy is applied, but no collector is running. Turn observability back on in the stack, or remove the policy (see Step 9's teardown).
 
 ### Metrics appear, but no traces
 

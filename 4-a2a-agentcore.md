@@ -23,7 +23,7 @@ The AgentCore runtime keeps its **default IAM inbound auth**, so it accepts only
 
 1. **Runs a "hello world" A2A agent on your laptop** ([`code/a2a/server_1.py`](code/a2a/server_1.py)) and calls it, so you can see what A2A requests and responses look like.
 2. **Deploys the same agent to AgentCore** with the AgentCore CLI, and calls it with SigV4-signed `awscurl`.
-3. **Publishes it through Kong** ([`config/kongctl/04-a2a-agent.yaml`](config/kongctl/04-a2a-agent.yaml)): an **AI Agent** of type `a2a` with the `kong-identity` auth strategy and `upstream.auth.type: aws`.
+3. **Publishes it through Kong** ([`config/kongctl/04-a2a-agent.yaml`](config/kongctl/04-a2a-agent.yaml)): an **AI Agent** of type `a2a` with the `kong-identity-oidc` auth strategy and `upstream.auth.type: aws`.
 4. **Calls it through Kong** without a token (Kong rejects it), with a token (the agent answers), and fetches its Agent Card, which Kong rewrites to point at the gateway.
 
 ## Before you start
@@ -174,12 +174,13 @@ The signed call returns the `that's the response` artifact. The unsigned one ret
 
 ```yaml
 ai_gateway_agents:
-  - ref: hello-agent
-    ai_gateway: !ref kong-aws
-    name: hello-agent
+  - ref: agentcore-hello
+    ai_gateway: !ref kong-aws-ai
+    name: agentcore-hello
     type: a2a
     access:
-      auth_strategies: [kong-identity]      # Step 3: a Kong Identity token is required
+      auth_strategies:
+        - !ref kong-identity-oidc           # Step 3: a Kong Identity token is required
     config:
       url: !env AGENTCORE_URL               # the runtime's invocation URL
       route:
@@ -192,6 +193,8 @@ ai_gateway_agents:
 ```
 
 `upstream.auth` has no keys on purpose. Kong uses the AWS default credential chain, which on Fargate resolves to the task role from Step 2. That role may call `bedrock-agentcore:InvokeAgentRuntime` on runtimes in this account, and nothing else on AgentCore.
+
+The EKS version of this guide tested this pattern end to end on Kong AI Gateway 2.3.1, where the same chain reads EKS Pod Identity credentials.
 
 Apply it with the files from earlier steps (they don't change):
 
@@ -238,9 +241,16 @@ curl -s https://kong-dp.$AWS_DOMAIN/a2a/.well-known/agent-card.json \
 
 AI Gateway rewrites the card's URLs to the gateway address, so an agent that discovers this card keeps talking to `https://kong-dp.<your domain>/a2a` and never learns the AgentCore URL.
 
-**See both sides of the call.** Run the token call again while tailing the AgentCore logs (`aws logs tail /aws/bedrock-agentcore/runtimes/$AGENTCORE_ID-DEFAULT --since 5m --region us-west-2`). In Konnect, open **AI Gateway** → `kong-aws` → **Analytics** to see the A2A request attributed to the `demo-agent` consumer.
+**See both sides of the call.** Run the token call again while tailing the AgentCore logs (`aws logs tail /aws/bedrock-agentcore/runtimes/$AGENTCORE_ID-DEFAULT --since 5m --region us-west-2`). In Konnect, open **AI Gateway** → `kong-aws-ai` → **Analytics** to see the A2A request attributed to the `demo-agent` consumer.
 
 > **Checkpoint: the agent works through Kong.** No token: `401` from Kong. With a token: the agent's artifact. The caller has no AWS credentials, and AgentCore still accepts only IAM-signed calls.
+
+In Konnect, the agent appears under **AI** → **Agents**:
+
+![Konnect Agents list showing AgentCore Hello World Agent (agentcore-hello), type A2A, route path /a2a](images/step4-a2a/02-konnect-agents.png)
+*The agent in Konnect (captured on the EKS version of this guide; the entity is the same).*
+
+This agent is a stub: it always answers `that's the response`. [Step 7](7-agent-model-tools.md) replaces it with a real agent that calls the model and the tools through Kong, on the same runtime and the same `/a2a` route.
 
 ## A second agent: talk to it from Python
 

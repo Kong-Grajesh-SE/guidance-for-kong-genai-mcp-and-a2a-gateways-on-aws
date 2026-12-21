@@ -17,11 +17,11 @@ Most companies already have plenty of REST APIs, so turning them into MCP tools 
 
 ## What it does, in plain English
 
-1. **Publishes an MCP server on Kong** at `https://kong-dp.<your domain>/mcp` ([`config/kongctl/05-mcp-server.yaml`](config/kongctl/05-mcp-server.yaml)). It's an **AI MCP Server** of type `conversion-listener`, which turns two REST endpoints into two MCP tools: `check-inventory` and `list-orders`.
-2. **Protects it with Kong Identity**: the same `kong-identity` auth strategy as the agent in Step 4.
+1. **Publishes an MCP server on Kong** at `https://kong-dp.<your domain>/mcp` ([`config/kongctl/05-mcp-server.yaml`](config/kongctl/05-mcp-server.yaml)). It's an **AI MCP Server** of type `conversion-listener`, which turns two REST endpoints into two MCP tools: `check_inventory` and `list_orders`.
+2. **Protects it with Kong Identity**: the same `kong-identity-oidc` auth strategy as the agent in Step 4.
 3. **Calls it like an MCP client would.** You initialize a session, list the tools and call one.
 
-The REST API behind the tools is the `echo-api` container ([go-httpbin](https://github.com/mccutchen/go-httpbin)) that already runs beside Kong in each Fargate task (Step 2). It returns whatever request it receives, so you can see exactly what Kong sent when an agent called a tool. It listens only on the task's `localhost`, so nothing outside the task can reach it.
+The REST API behind the tools is the `inventory-api` container that already runs beside Kong in each Fargate task (Step 2). It's a tiny Python web server with two endpoints, `/inventory?sku=...` and `/orders?status=...`, three products and four orders: the same data as the EKS version of this guide. It listens only on the task's `127.0.0.1:8081`, so nothing outside the task can reach it. Its answers are specific enough that you can tell when an agent really used a tool, which Step 7 relies on.
 
 ## Before you start
 
@@ -35,21 +35,22 @@ Each tool in the file maps an MCP tool to one REST call:
 
 ```yaml
 ai_gateway_mcp_servers:
-  - ref: inventory-mcp
+  - ref: inventory-tools
     type: conversion-listener
     access:
       acl_attribute_type: consumer
-      auth_strategies: [kong-identity]        # same Kong Identity token as /a2a
+      auth_strategies:
+        - !ref kong-identity-oidc#name        # same Kong Identity token as /a2a; MCP servers list strategies by name
     config:
-      url: http://localhost:8080/anything      # the REST API (echo-api sidecar)
+      url: http://localhost:8081              # the REST API (inventory-api sidecar)
       route:
         paths: [/mcp]
         strip_path: true
     tools:
-      - name: check-inventory
+      - name: check_inventory
         description: Check how many units of a product are in stock, by SKU.
         method: GET
-        path: /mcp/inventory                   # /mcp is stripped, so Kong calls /anything/inventory
+        path: /mcp/inventory                  # /mcp is stripped, so Kong calls /inventory
         parameters:
           - name: sku
             in: query
@@ -57,7 +58,9 @@ ai_gateway_mcp_servers:
             schema: { type: string }
 ```
 
-Tool paths start with `/mcp` because they must match the MCP server's route. `strip_path` removes it before Kong calls the upstream, so `check-inventory` becomes `GET http://localhost:8080/anything/inventory?sku=...`. To expose a real API instead, change `url` and the `tools` list, and apply again.
+Tool paths start with `/mcp` because they must match the MCP server's route. `strip_path` removes it before Kong calls the upstream, so `check_inventory` becomes `GET http://localhost:8081/inventory?sku=...`. To expose a real API instead, change `url` and the `tools` list, and apply again.
+
+Tool names use underscores (`check_inventory`, not `check-inventory`). Amazon Nova fails on tool names with hyphens, which the EKS version of this guide found when its agent started calling these tools (Step 7).
 
 ## Publish it
 
@@ -115,7 +118,7 @@ curl -s -X POST https://kong-dp.$AWS_DOMAIN/mcp "${MCP[@]}" \
   --data '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
 ```
 
-The result lists `check-inventory` and `list-orders`, each with its description, annotations and an `inputSchema` built from the `parameters` in the file. This is exactly what an agent sees when it asks Kong which tools exist.
+The result lists `check_inventory` and `list_orders`, each with its description, annotations and an `inputSchema` built from the `parameters` in the file. This is exactly what an agent sees when it asks Kong which tools exist.
 
 Look at the argument names in each `inputSchema`. Kong prefixes every parameter with where it goes in the REST call, so `sku` (a query parameter) becomes **`query_sku`**, and `status` becomes **`query_status`**. Tool calls must use those names.
 
@@ -123,17 +126,25 @@ Look at the argument names in each `inputSchema`. Kong prefixes every parameter 
 
 ```bash
 curl -s -X POST https://kong-dp.$AWS_DOMAIN/mcp "${MCP[@]}" \
-  --data '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"check-inventory","arguments":{"query_sku":"KONG-123"}}}'
+  --data '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"check_inventory","arguments":{"query_sku":"KONG-123"}}}'
 ```
 
-The result's `content` holds the echo API's view of the REST call Kong made, with `"isError": false`. Look for `"url": "http://localhost:8080/anything/inventory?sku=KONG-123"` and `"args": {"sku": ["KONG-123"]}`. go-httpbin shows query values as lists. The agent's MCP tool call became a normal REST request, made and logged by Kong.
+The result's `content` holds the inventory API's answer, with `"isError": false`:
+
+```
+{"sku": "KONG-123", "name": "Kong hoodie", "in_stock": 42, "warehouse": "Portland"}
+```
+
+The MCP tool call became `GET /inventory?sku=KONG-123` to the REST API, made and logged by Kong. Try `KONG-456` too: it's out of stock, with a restock date.
 
 Try the second tool:
 
 ```bash
 curl -s -X POST https://kong-dp.$AWS_DOMAIN/mcp "${MCP[@]}" \
-  --data '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list-orders","arguments":{"query_status":"shipped"}}}'
+  --data '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_orders","arguments":{"query_status":"pending"}}}'
 ```
+
+It returns the two pending orders, `ORD-1002` and `ORD-1004`.
 
 ### 4. Without a token
 
@@ -145,9 +156,16 @@ curl -si -X POST https://kong-dp.$AWS_DOMAIN/mcp -H "Content-Type: application/j
 
 `HTTP/1.1 401 Unauthorized`. The tools are as protected as the agent.
 
+In Konnect, the server appears under **AI** → **MCP Servers**, with its two tools:
+
+![Konnect MCP Servers list showing Inventory and Orders Tools (inventory-tools), type Conversion listener, 2 tools](images/step5-mcp/02-konnect-mcp-servers.png)
+*The MCP server in Konnect (captured on the EKS version of this guide; the entity is the same).*
+
 ## Point a real agent at it
 
-Any MCP client that supports Streamable HTTP and bearer tokens can use `https://kong-dp.<your domain>/mcp` as its server URL. That includes agents built with the Strands SDK and running on AgentCore. Give the client the Kong Identity client ID and secret, or a token-fetching hook, rather than credentials for each tool's backend.
+Any MCP client that supports Streamable HTTP and bearer tokens can use `https://kong-dp.<your domain>/mcp` as its server URL. [Step 7](7-agent-model-tools.md) does exactly that, with a Strands agent on AgentCore. Give the client a Kong Identity client ID and secret, or a token-fetching hook, rather than credentials for each tool's backend.
+
+The MCP client in Step 7 also sends `GET /mcp` to look for an optional event stream. Kong answers `405`, which is harmless.
 
 ## Go further
 
@@ -165,16 +183,17 @@ See [AI MCP Server](https://developer.konghq.com/ai-gateway/entities/ai-mcp-serv
 
 ## Verify
 
-- `tools/list` with a token returns `check-inventory` and `list-orders`.
-- `tools/call` for `check-inventory` returns the echo showing `/anything/inventory?sku=KONG-123`.
+- `tools/list` with a token returns `check_inventory` and `list_orders`.
+- `tools/call` for `check_inventory` with `KONG-123` returns `"in_stock": 42` from the inventory API.
 - `tools/list` without a token returns `401`.
 - Step 4's `/a2a` call still works.
 
 ## Common problems
 
 - **The tool call returns an error about missing arguments.** Use `query_sku`, not `sku` (see [List the tools](#2-list-the-tools)).
+- **The tool returns `unknown sku`.** The inventory API knows only `KONG-123`, `KONG-456` and `AWS-789`.
 - **Calls after `initialize` are rejected as an invalid or unknown session.** `MCP_SESSION_ID` is empty or from an older session, or `MCP_SESSION_SECRET` changed since the session started. Re-run the initialize commands and rebuild the `MCP` header list.
-- **`tools/call` returns `502`.** Kong couldn't reach the echo API. Check that the `echo-api` container is running in the task (`aws ecs describe-tasks ... --query 'tasks[0].containers[].{name:name,status:lastStatus}'`).
+- **`tools/call` returns `502`.** Kong couldn't reach the inventory API. Check that the `inventory-api` container is running in the task (`aws ecs describe-tasks ... --query 'tasks[0].containers[].{name:name,status:lastStatus}'`).
 - **`401` with a token.** The token expired. Fetch a new one and rebuild the `MCP` array.
 - **More:** see [docs/troubleshooting.md](docs/troubleshooting.md#step-5-mcp-gateway).
 

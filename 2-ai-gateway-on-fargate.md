@@ -15,10 +15,10 @@ This step is also where AWS IAM enters the picture. Kong never gets AWS access k
 
 ## What it does, in plain English
 
-1. Creates a **Konnect AI Gateway** named `kong-aws`, declared in a kongctl file.
+1. Creates a **Konnect AI Gateway** named `kong-aws-ai`, declared in a kongctl file.
 2. Generates the **data plane certificate**: the public half is registered in Konnect, and the private key goes to **AWS Secrets Manager**.
 3. Deploys a CloudFormation stack, [`infra/02-ai-gateway-fargate.yaml`](infra/02-ai-gateway-fargate.yaml), with:
-   - two **Fargate tasks** running `kong/kong-ai-gateway:2.4.1` in the private subnets, one per Availability Zone. An `echo-api` sidecar container in each task backs Step 5.
+   - two **Fargate tasks** running `kong/kong-ai-gateway:2.4.1` in the private subnets, one per Availability Zone. An `inventory-api` sidecar container in each task is the REST API that Step 5 turns into MCP tools.
    - a **task role** allowing only `bedrock:InvokeModel*`, `bedrock:ApplyGuardrail` and `bedrock-agentcore:InvokeAgentRuntime` in this account. This is the identity Kong signs requests with.
    - an internet-facing **NLB** with your ACM certificate on port 443 (TLS 1.3 policy, no plain-HTTP listener). It health-checks Kong's readiness endpoint.
    - a **Route 53 alias**, `kong-dp.<your domain>`, pointing at the NLB.
@@ -30,7 +30,7 @@ This step is also where AWS IAM enters the picture. Kong never gets AWS access k
 - [kongctl](https://developer.konghq.com/kongctl/) **1.33 or later** (`kongctl version`).
 - A Kong Konnect account. If you don't have one, subscribe to [Kong Konnect on the AWS Marketplace](https://aws.amazon.com/marketplace/pp/prodview-77nhc3l2cn5im). This guide uses the Konnect **US** region, kongctl's default.
 
-> **Who can reach the gateway while you build it.** The stack's `AllowedIngressCidr` parameter controls who can reach port 443. The command below sets it to your current public IP only, which is a good default while you follow the guide. Every endpoint from Step 3 on also requires a Kong Identity token, so you can widen it later for a demo audience.
+> **Who can reach the gateway while you build it.** The stack's `AllowedIngressCidr` parameter controls who can reach port 443. The command below sets it to your current public IP only, which is a good default while you follow the guide. Every endpoint from Step 3 on also requires a Kong Identity token. Step 7 widens it, because the agent on AgentCore calls the gateway from AWS-managed addresses.
 
 ---
 
@@ -60,7 +60,7 @@ export KONG_DP_CERT="$(cat $WORKDIR/dp-cert/tls.crt)"
 
 ## Create the AI Gateway in Konnect
 
-[`config/kongctl/02-ai-gateway.yaml`](config/kongctl/02-ai-gateway.yaml) declares the `kong-aws` AI Gateway and its data plane certificate. All kongctl files in this guide use the `kong-aws-guidance` namespace, so they never touch other resources in your Konnect organization.
+[`config/kongctl/02-ai-gateway.yaml`](config/kongctl/02-ai-gateway.yaml) declares the `kong-aws-ai` AI Gateway and its data plane certificate. All kongctl files in this guide use the `kong-aws-guidance` namespace, so they never touch other resources in your Konnect organization.
 
 Preview, then apply. Run these from the root of this repo:
 
@@ -74,9 +74,9 @@ kongctl apply -f config/kongctl/02-ai-gateway.yaml --auto-approve
 Read the two endpoints the data plane connects to:
 
 ```bash
-export KONG_CP_ENDPOINT="$(kongctl get ai-gateway kong-aws --output json \
+export KONG_CP_ENDPOINT="$(kongctl get ai-gateway kong-aws-ai --output json \
   --jq '.endpoints.configuration | sub("^https://"; "") | sub(":443$"; "")' --jq-raw-output):443"
-export KONG_TELEMETRY_ENDPOINT="$(kongctl get ai-gateway kong-aws --output json \
+export KONG_TELEMETRY_ENDPOINT="$(kongctl get ai-gateway kong-aws-ai --output json \
   --jq '.endpoints.telemetry | sub("^https://"; "") | sub(":443$"; "")' --jq-raw-output):443"
 echo $KONG_CP_ENDPOINT $KONG_TELEMETRY_ENDPOINT
 ```
@@ -139,10 +139,10 @@ What the task runs, in short:
 
 ## Check the data plane
 
-In Konnect, open **AI Gateway** → `kong-aws` → **Data Plane Nodes**, or ask kongctl:
+In Konnect, open **AI Gateway** → `kong-aws-ai` → **Data Plane Nodes**, or ask kongctl:
 
 ```bash
-kongctl get ai-gateway nodes --gateway-name kong-aws
+kongctl get ai-gateway nodes --gateway-name kong-aws-ai
 ```
 
 You should see two nodes, one per Fargate task, with version `2.4.1`.
@@ -184,7 +184,7 @@ curl -i --resolve kong-dp.$AWS_DOMAIN:443:$KONG_IP https://kong-dp.$AWS_DOMAIN
 
 ## Verify
 
-- `kongctl get ai-gateway nodes --gateway-name kong-aws` lists two connected nodes.
+- `kongctl get ai-gateway nodes --gateway-name kong-aws-ai` lists two connected nodes.
 - `curl -i https://kong-dp.$AWS_DOMAIN` returns **`404`** with Kong's `"no Route matched with those values"` body.
 
 ## Common problems
@@ -205,6 +205,6 @@ aws cloudformation wait stack-delete-complete --region $AWS_REGION --stack-name 
 aws secretsmanager delete-secret --region $AWS_REGION --secret-id $PROJECT/dp-cluster-cert --force-delete-without-recovery
 ```
 
-Deleting the `kong-aws` AI Gateway in Konnect is covered in [docs/teardown.md](docs/teardown.md).
+Deleting the `kong-aws-ai` AI Gateway in Konnect is covered in [docs/teardown.md](docs/teardown.md).
 
 [← Step 1](1-aws-foundation.md) · **Step 2** · [Step 3 →](3-kong-identity.md)

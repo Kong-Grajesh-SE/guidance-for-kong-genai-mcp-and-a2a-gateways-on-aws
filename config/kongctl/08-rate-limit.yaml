@@ -1,0 +1,41 @@
+# Step 8: rate limit the agent at /a2a.
+#
+# After Step 7, one call to the agent fans out into several model and tool
+# calls, each spending Bedrock tokens. This request limit stops extra calls at
+# Kong, before they reach AgentCore, Bedrock or the tools.
+#
+# The policy is global but runs only where its condition matches: requests to
+# the agent's /a2a route. (Kong's A2A rate-limit guide attaches the policy to
+# the agent instead; a conditional global policy lets this step add a file
+# without editing Step 4's.) Conditions need runtime 2.1 or later.
+#
+# minute: 3 is deliberately low, so you can trigger it by hand. policy: local
+# counts in each data plane task's memory; with two Fargate tasks, a caller gets
+# up to 3 per task before the 429. Use policy: redis (ElastiCache/MemoryDB) for
+# one shared count.
+#
+# Apply (with the earlier files):
+#   kongctl apply -f config/kongctl/02-ai-gateway.yaml \
+#                 -f config/kongctl/03b-auth-strategy.yaml \
+#                 -f config/kongctl/04-a2a-agent.yaml \
+#                 -f config/kongctl/05-mcp-server.yaml \
+#                 -f config/kongctl/06-llm-bedrock.yaml \
+#                 -f config/kongctl/08-rate-limit.yaml --auto-approve
+
+_defaults:
+  kongctl:
+    namespace: kong-aws-guidance
+
+ai_gateway_policies:
+  - ref: a2a-rate-limit
+    ai_gateway: !ref kong-aws-ai
+    name: a2a-rate-limit
+    display_name: A2A rate limit (3 per minute per caller)
+    type: rate-limiting
+    enabled: true
+    global: true
+    condition: 'http.path == "/a2a" || http.path == "/a2a/"'
+    config:
+      minute: 3
+      limit_by: consumer   # the Kong Identity client (Step 3); falls back to the client IP
+      policy: local

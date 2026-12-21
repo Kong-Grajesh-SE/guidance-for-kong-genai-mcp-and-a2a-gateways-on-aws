@@ -53,9 +53,9 @@ Agents in another cloud, on-premises or at a partner can call agents on AgentCor
 Konnect manages any number of data planes from one AI Gateway definition. The same models, agents, MCP servers and policies can run on Fargate in several accounts or regions, and on data planes outside AWS if part of your estate lives elsewhere.
 
 **9. AI-aware observability in one place.**
-Kong records token counts, cost, model, latency and consumer for each AI request in Konnect, along with A2A and MCP traffic. Its OpenTelemetry policy exports GenAI traces and metrics to an ADOT collector, and from there to X-Ray and CloudWatch, next to the rest of your AWS telemetry (Step 7).
+Kong records token counts, cost, model, latency and consumer for each AI request in Konnect, along with A2A and MCP traffic. Its OpenTelemetry policy exports GenAI traces and metrics to an ADOT collector, and from there to X-Ray and CloudWatch, next to the rest of your AWS telemetry (Step 9).
 
-> **Note on scope.** This guide configures points 1 (with one provider), 2, 3 (token limits), 4, 6, 7 and 9 (Step 7 is optional). Semantic caching, dollar budgets, a second provider and multi-region data planes are described in each step's **Go further** section but not deployed.
+> **Note on scope.** This guide configures points 1 (with one provider), 2, 3 (token limits), 4, 6, 7 and 9 (Step 9 is optional). Semantic caching, dollar budgets, a second provider and multi-region data planes are described in each step's **Go further** section but not deployed.
 
 ## How Kong uses the AWS services you already pay for
 
@@ -68,13 +68,13 @@ Kong adds to your AWS footprint. It doesn't route around it. Here is what this r
 | **Network Load Balancer** | Kong's public entry point, TLS 1.3, health-checking Kong's readiness endpoint. | Step 2 |
 | **AWS Certificate Manager** | Wildcard certificate on the NLB, validated through Route 53 by CloudFormation, renewed by AWS. | Step 1 |
 | **Route 53** | Domain, certificate validation and the `kong-dp.<domain>` alias. | Steps 1, 2 |
-| **Secrets Manager** | Holds the data plane's mTLS certificate and key, injected into the task at start-up. | Step 2 |
+| **Secrets Manager** | Holds the data plane's mTLS certificate and key, injected into the task at start-up, and the Step 7 agent's Kong Identity client secret. | Steps 2, 7 |
 | **Amazon VPC + NAT gateway** | Private subnets for the tasks; outbound access to Konnect and AWS APIs. | Step 1 |
-| **Bedrock AgentCore** | Hosts the A2A agent with its default IAM auth; Kong invokes it with SigV4. | Step 4 |
-| **Amazon Bedrock** | Serves the model behind `/llm/v1` through the Converse API. | Step 6 |
+| **Bedrock AgentCore** | Hosts the A2A agent with its default IAM auth; Kong invokes it with SigV4. In Step 7 the agent calls the model and tools through Kong. | Steps 4, 7 |
+| **Amazon Bedrock** | Serves the model behind `/v1` through the Converse API. | Step 6 |
 | **Bedrock Guardrails** | The guardrail Kong applies to prompts and responses. | Step 6 |
-| **CloudWatch** | Kong task logs, AgentCore runtime logs, ECS Container Insights; with Step 7, Kong's GenAI metrics and a dashboard. | Steps 2, 4, 7 |
-| **AWS X-Ray** | Optional: one trace per request through Kong, with GenAI attributes, through the ADOT collector. | Step 7 |
+| **CloudWatch** | Kong task logs, AgentCore runtime logs, ECS Container Insights; with Step 9, Kong's GenAI metrics and a dashboard. | Steps 2, 4, 7 |
+| **AWS X-Ray** | Optional: one trace per request through Kong, with GenAI attributes, through the ADOT collector. | Step 9 |
 | **ElastiCache / MemoryDB** | Not deployed. The optional backend for shared rate-limit counters and semantic caching. | Go further |
 
 ## Who owns what

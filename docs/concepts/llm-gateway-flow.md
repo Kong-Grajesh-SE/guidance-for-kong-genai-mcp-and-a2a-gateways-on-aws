@@ -7,12 +7,12 @@
 
 ## One call, step by step
 
-1. **The app calls one endpoint in one format.** `POST https://kong-dp.<domain>/llm/v1/chat/completions`, OpenAI Chat Completions format, `"model": "bedrock-chat"`, and a Kong Identity bearer token. Any OpenAI-compatible SDK works by changing `base_url`.
-2. **Kong identifies the caller.** The `kong-identity` auth strategy validates the token and maps it to the `demo-agent` consumer. No valid token means `401`, and nothing else runs.
+1. **The app calls one endpoint in one format.** `POST https://kong-dp.<domain>/v1/chat/completions`, OpenAI Chat Completions format, `"model": "nova-micro"`, and a Kong Identity bearer token. Any OpenAI-compatible SDK works by changing `base_url`.
+2. **Kong identifies the caller.** The `kong-identity-oidc` auth strategy validates the token and maps it to the `demo-agent` consumer. No valid token means `401`, and nothing else runs.
 3. **The model's policies run on the request.** Either can stop the call before the model sees it:
    - `ai-aws-guardrails` sends the prompt to Bedrock's `ApplyGuardrail` API, signed with the task role. If the guardrail intervenes, Kong rejects the request.
    - `ai-rate-limiting-advanced` checks the token budget for the current window. Over the limit means `429`.
-4. **Kong translates and signs.** The AI Model maps `bedrock-chat` to its target, the Bedrock model or inference profile in `BEDROCK_MODEL_ID`. It converts the OpenAI request to the Bedrock **Converse** API and signs it with SigV4 using the ECS task role.
+4. **Kong translates and signs.** The AI Model maps `nova-micro` to its target, the Nova Micro inference profile `us.amazon.nova-micro-v1:0`. It converts the OpenAI request to the Bedrock **Converse** API and signs it with SigV4 using the ECS task role.
 5. **The guardrail checks the answer** (`guarding_mode: BOTH`), masking or blocking as the guardrail says.
 6. **Kong records usage and returns an OpenAI-shaped response.** Input and output tokens and the estimated cost go to Konnect analytics under the consumer, and count toward the token limit.
 

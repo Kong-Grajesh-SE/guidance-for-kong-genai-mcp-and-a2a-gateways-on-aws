@@ -3,7 +3,9 @@
 It does what any A2A client agent does:
   1. gets a short-lived token from Kong Identity (OAuth2 client credentials),
   2. discovers the remote agent's Agent Card through Kong,
-  3. sends A2A 1.0 JSON-RPC messages to the URL the card advertises.
+  3. sends A2A JSON-RPC messages (message/send) to the URL the card advertises.
+     message/send is the A2A 0.3 method: the Step 4 stub accepts it (it keeps 0.3
+     compatibility), and so does the Step 7 Strands agent (A2A SDK 0.3).
 
 The caller never holds AWS credentials: Kong checks the token and signs the
 call to Bedrock AgentCore with its own IAM role.
@@ -77,6 +79,8 @@ def agent_endpoint(card: dict) -> str:
 def texts_from_result(result: dict) -> list[str]:
     """Collect text parts from a Task (artifacts) or a Message result."""
     out = []
+    if result.get("kind") == "message":
+        return [p["text"] for p in result.get("parts", []) if "text" in p]
     task = result.get("task", result)
     for artifact in task.get("artifacts", []) or []:
         out += [p["text"] for p in artifact.get("parts", []) if "text" in p]
@@ -91,7 +95,7 @@ def main() -> None:
         tokens = TokenSource(http)
 
         def headers() -> dict:
-            return {"Authorization": f"Bearer {tokens.get()}", "A2A-Version": "1.0"}
+            return {"Authorization": f"Bearer {tokens.get()}"}
 
         card_resp = http.get(f"{AGENT_BASE}/.well-known/agent-card.json", headers=headers())
         card_resp.raise_for_status()
@@ -114,12 +118,13 @@ def main() -> None:
             payload = {
                 "jsonrpc": "2.0",
                 "id": str(uuid.uuid4()),
-                "method": "SendMessage",
+                "method": "message/send",
                 "params": {
                     "message": {
+                        "kind": "message",
                         "messageId": str(uuid.uuid4()),
-                        "role": "ROLE_USER",
-                        "parts": [{"text": prompt}],
+                        "role": "user",
+                        "parts": [{"kind": "text", "text": prompt}],
                     }
                 },
             }

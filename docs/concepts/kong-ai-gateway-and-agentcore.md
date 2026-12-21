@@ -26,7 +26,7 @@ Neither replaces the other. AgentCore makes agents easy to run. Kong keeps the t
 | Agents and clients outside AWS | Would need AWS credentials | Need only an OAuth2 token |
 | Agent Card discovery | Serves the card | Rewrites the card's URLs to the gateway, so callers never learn the runtime URL |
 | Limits and analytics across agents, models and tools | Per service | One consumer identity across A2A, MCP and LLM traffic |
-| Logs and traces | Runtime logs in CloudWatch | Per-request analytics in Konnect; GenAI traces and metrics in X-Ray and CloudWatch (Step 7) |
+| Logs and traces | Runtime logs in CloudWatch | Per-request analytics in Konnect; GenAI traces and metrics in X-Ray and CloudWatch (Step 9) |
 
 ## Why SigV4, and not a shared token
 
@@ -38,10 +38,10 @@ AgentCore Runtime accepts **either** IAM (SigV4) **or** JWT bearer tokens for in
 
 ## Agents inside AgentCore calling out
 
-The same gateway works in the other direction. An agent running on AgentCore can use Kong for its own outbound calls:
+The same gateway works in the other direction. An agent running on AgentCore can use Kong for its own outbound calls, which is exactly what the [Step 7](../../7-agent-model-tools.md) agent does:
 
-- `https://kong-dp.<domain>/llm/v1` for models (Step 6)
+- `https://kong-dp.<domain>/v1` for models (Step 6)
 - `/mcp` for tools (Step 5)
 - `/a2a` routes for other agents (Step 4)
 
-It needs a Kong Identity token, which AgentCore Identity can hold as an OAuth2 credential provider. The agent then needs no model API keys and no per-tool credentials.
+It needs a Kong Identity token. The Step 7 agent reads its client secret from Secrets Manager with its own IAM role; AgentCore Identity can also hold it as an OAuth2 credential provider. Either way, the agent needs no model API keys and no per-tool credentials.

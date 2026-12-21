@@ -10,10 +10,10 @@ _defaults:
     namespace: kong-aws-guidance
 
 ai_gateways:
-  - ref: kong-aws
-    name: kong-aws
-    display_name: Kong AI Gateway on AWS
-    description: LLM, MCP and A2A gateway running on Amazon ECS with AWS Fargate
+  - ref: kong-aws-ai
+    name: kong-aws-ai
+    display_name: Kong AWS AI Gateway
+    description: AI Gateway for the AWS guidance repo (Amazon ECS with AWS Fargate)
     deployment_type: hybrid
     min_runtime_version: "2.4"
     labels:
@@ -24,7 +24,7 @@ ai_gateways:
 # AWS Secrets Manager and in the Fargate task.
 ai_gateway_data_plane_certificates:
   - ref: kong-aws-fargate-dp-cert
-    ai_gateway: !ref kong-aws
+    ai_gateway: !ref kong-aws-ai
     title: kong-aws-fargate-dp
     description: Client certificate used by the ECS Fargate data plane tasks
     cert: !env KONG_DP_CERT

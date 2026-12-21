@@ -1,3 +1,7 @@
 .DS_Store
 __pycache__/
 *.pyc
+# The AgentCore project, if created inside the repo
+agentcorekong/
+.konnect-profile
+mcp-headers.txt

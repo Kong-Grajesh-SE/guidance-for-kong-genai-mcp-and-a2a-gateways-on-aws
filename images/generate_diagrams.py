@@ -8,7 +8,8 @@ Writes:
     images/step4-a2a/01-a2a-flow.svg
     images/step5-mcp/01-mcp-flow.svg
     images/step6-llm/01-llm-flow.svg
-    images/step7-observability/01-observability-flow.svg
+    images/step7-agent/01-agent-flow.svg
+    images/step9-observability/01-observability-flow.svg
 """
 
 from pathlib import Path
@@ -158,7 +159,7 @@ def reference_architecture():
         "internet-facing NLB that terminates TLS with an ACM certificate. The NLB forwards to Kong AI Gateway 2.4 "
         "running as two Amazon ECS tasks on AWS Fargate in private subnets in two Availability Zones. Each task has "
         "an IAM task role, which Kong uses to sign calls with SigV4 to Amazon Bedrock (models and Guardrails) and to "
-        "an agent on Amazon Bedrock AgentCore Runtime, and an echo-api sidecar that Kong exposes as MCP tools. "
+        "an agent on Amazon Bedrock AgentCore Runtime, and an inventory-api sidecar that Kong exposes as MCP tools. "
         "AWS Secrets Manager supplies the data plane certificate, CloudWatch receives logs. Kong Konnect hosts the "
         "AI Gateway control plane, Kong Identity and analytics; the tasks connect out to it through a NAT gateway "
         "for configuration and telemetry only.",
@@ -197,8 +198,8 @@ def reference_architecture():
     for i, (x, az) in enumerate(((520, "AZ a"), (775, "AZ b"))):
         s.group(x, 440, 225, 250, f"Fargate task · {az}", stroke=G600)
         s.node(x + 14, 476, 197, 84, "Kong AI Gateway", ["`kong-ai-gateway:2.4.1`", "data plane"], kind="kong")
-        s.node(x + 14, 572, 197, 58, "echo-api sidecar", ["REST API for MCP tools", "`localhost:8080`"], kind="plain")
-        s.node(x + 14, 640, 197, 38, "ADOT collector · Step 7", [], kind="plain")
+        s.node(x + 14, 572, 197, 58, "inventory-api sidecar", ["REST API for MCP tools", "`localhost:8081`"], kind="plain")
+        s.node(x + 14, 640, 197, 38, "ADOT collector · Step 9", [], kind="plain")
     s.badge(520, 706, "IAM task role: SigV4 signer")
     s.badge(520, 734, "No access keys anywhere", fill=G700, tfill=WHITE)
     s.node(775, 706, 225, 50, "Secrets Manager", ["data plane mTLS cert"])
@@ -206,11 +207,11 @@ def reference_architecture():
 
     # AWS services (right)
     s.label(1080, 290, "AWS AI services")
-    s.node(1080, 312, 300, 72, "Amazon Bedrock", ["Converse API: Nova, Claude, ...", "via the LLM Gateway, /llm/v1"])
+    s.node(1080, 312, 300, 72, "Amazon Bedrock", ["Converse API: Nova, Claude, ...", "via the LLM Gateway, /v1"])
     s.node(1080, 400, 300, 56, "Bedrock Guardrails", ["ApplyGuardrail on prompts + replies"])
     s.node(1080, 500, 300, 72, "Bedrock AgentCore Runtime", ["A2A agent, IAM (SigV4) inbound", "via the Agent Gateway, /a2a"])
     s.node(1080, 600, 300, 56, "More MCP servers and APIs", ["AgentCore Gateway, REST, SaaS"], kind="plain")
-    s.node(1080, 690, 300, 56, "X-Ray + CloudWatch metrics", ["GenAI traces and metrics (Step 7)"])
+    s.node(1080, 690, 300, 56, "X-Ray + CloudWatch metrics", ["GenAI traces and metrics (Step 9)"])
 
     # Request traffic
     s.path([(232, 380), (256, 380), (256, 350), (520, 350)], "request")
@@ -249,7 +250,7 @@ def a2a_flow():
         1280, 520,
         "A2A flow: an agent behind Kong's Agent Gateway on Bedrock AgentCore",
         "1: the calling agent gets a client-credentials token from Kong Identity. 2: it calls https://kong-dp.<domain>/a2a "
-        "with the token. 3: Kong AI Gateway validates the token with the kong-identity auth strategy and maps it to the "
+        "with the token. 3: Kong AI Gateway validates the token with the kong-identity-oidc auth strategy and maps it to the "
         "demo-agent consumer; calls without a valid token get 401 and stop here. 4: Kong signs the request with AWS SigV4 "
         "using its ECS task role and forwards it to the AgentCore Runtime, whose default IAM inbound auth accepts only "
         "signed calls. 5: the agent answers; Kong rewrites the Agent Card URLs to the gateway and records analytics in Konnect.",
@@ -260,14 +261,14 @@ def a2a_flow():
     s.node(40, 120, 220, 56, "Kong Identity", ["token issuer (Konnect)"], kind="konnect")
 
     s.group(340, 120, 440, 300, "Kong AI Gateway  ·  Fargate task", stroke=LIME, label_fill=LIME)
-    s.node(364, 156, 392, 64, "AI Agent  hello-agent", ["`type: a2a   route: /a2a`"], kind="kong")
-    s.node(364, 236, 392, 52, "Auth strategy  kong-identity", ["checks signature, issuer, audience, expiry"], kind="plain")
+    s.node(364, 156, 392, 64, "AI Agent  agentcore-hello", ["`type: a2a   route: /a2a`"], kind="kong")
+    s.node(364, 236, 392, 52, "Auth strategy  kong-identity-oidc", ["introspects the token with Kong Identity"], kind="plain")
     s.node(364, 300, 392, 52, "upstream.auth  type: aws", ["SigV4 with the ECS task role, no keys"], kind="plain")
     s.text(560, 398, "No token or a bad token: 401, nothing reaches AWS", size=12, weight=700, fill=BAY, anchor="middle")
 
     s.group(860, 120, 380, 300, "Amazon Bedrock AgentCore", stroke=G300)
     s.node(884, 156, 332, 64, "AgentCore Runtime", ["default IAM inbound auth", "accepts SigV4-signed calls only"])
-    s.node(884, 244, 332, 64, "A2A agent  server_1.py", ["Agent Card + SendMessage"], kind="plain")
+    s.node(884, 244, 332, 64, "A2A agent on the runtime", ["Step 4 stub, then Step 7's inventory agent"], kind="plain")
     s.node(884, 332, 332, 52, "CloudWatch Logs", ["runtime logs"])
 
     s.path([(150, 210), (150, 176)], "request")
@@ -294,9 +295,9 @@ def mcp_flow():
         1280, 500,
         "MCP flow: a REST API exposed as MCP tools by Kong",
         "An MCP client calls https://kong-dp.<domain>/mcp with a Kong Identity token over Streamable HTTP: initialize, "
-        "tools/list, tools/call. Kong's AI MCP Server inventory-mcp, type conversion-listener, checks the token, lists the "
-        "tools check-inventory and list-orders it generated from its configuration, and turns each tool call into a REST "
-        "request such as GET http://localhost:8080/anything/inventory?sku=KONG-123 to the echo-api sidecar in the same "
+        "tools/list, tools/call. Kong's AI MCP Server inventory-tools, type conversion-listener, checks the token, lists the "
+        "tools check_inventory and list_orders it generated from its configuration, and turns each tool call into a REST "
+        "request such as GET http://localhost:8081/inventory?sku=KONG-123 to the inventory-api sidecar in the same "
         "Fargate task. Session state is encrypted into the Mcp-Session-Id, so any task can serve any call.",
     )
     header(s, "MCP Gateway: REST API to MCP tools", "No MCP server to write. Kong publishes the tools, checks the caller and makes the REST call.")
@@ -304,14 +305,14 @@ def mcp_flow():
     s.node(40, 150, 230, 110, "MCP client", ["agent, IDE or app", "Streamable HTTP", "initialize · tools/list · tools/call"], kind="client")
 
     s.group(350, 110, 520, 300, "Kong AI Gateway  ·  Fargate task", stroke=LIME, label_fill=LIME)
-    s.node(374, 146, 472, 64, "AI MCP Server  inventory-mcp", ["`type: conversion-listener   route: /mcp`"], kind="kong")
-    s.node(374, 226, 228, 64, "check-inventory", ["`GET /inventory?sku=`"], kind="plain")
-    s.node(618, 226, 228, 64, "list-orders", ["`GET /orders?status=`"], kind="plain")
-    s.node(374, 306, 472, 44, "Auth strategy kong-identity  ·  client-side sessions", [], kind="plain")
+    s.node(374, 146, 472, 64, "AI MCP Server  inventory-tools", ["`type: conversion-listener   route: /mcp`"], kind="kong")
+    s.node(374, 226, 228, 64, "check_inventory", ["`GET /inventory?sku=`"], kind="plain")
+    s.node(618, 226, 228, 64, "list_orders", ["`GET /orders?status=`"], kind="plain")
+    s.node(374, 306, 472, 44, "Auth strategy kong-identity-oidc  ·  client-side sessions", [], kind="plain")
     s.text(374, 386, "Auth fails: 401. Sessions live in the Mcp-Session-Id, so any task serves any call.", size=12, fill=BAY)
-    s.text(640, 446, "tools/call {query_sku: KONG-123}  becomes  GET http://localhost:8080/anything/inventory?sku=KONG-123", size=12, fill=LIME, anchor="middle", mono=True)
+    s.text(640, 446, "tools/call {query_sku: KONG-123}  becomes  GET http://localhost:8081/inventory?sku=KONG-123", size=12, fill=LIME, anchor="middle", mono=True)
 
-    s.node(950, 170, 290, 92, "echo-api sidecar", ["go-httpbin on localhost:8080", "stands in for your REST API"], kind="plain")
+    s.node(950, 170, 290, 92, "inventory-api sidecar", ["127.0.0.1:8081 in the same task", "3 products, 4 orders"], kind="plain")
     s.node(950, 290, 290, 64, "Your real APIs", ["change url and tools, apply again"])
 
     s.path([(270, 205), (374, 205)], "request", "Bearer token", (322, 197))
@@ -328,25 +329,25 @@ def llm_flow():
     s = Svg(
         1280, 500,
         "LLM flow: Amazon Bedrock behind Kong's LLM Gateway",
-        "An app calls https://kong-dp.<domain>/llm/v1/chat/completions in the OpenAI format with model bedrock-chat and a "
-        "Kong Identity token. Kong's AI Model bedrock-chat checks the token, runs the ai-aws-guardrails policy (Bedrock "
+        "An app calls https://kong-dp.<domain>/v1/chat/completions in the OpenAI format with model nova-micro and a "
+        "Kong Identity token. Kong's AI Model nova-micro checks the token, runs the ai-aws-guardrails policy (Bedrock "
         "ApplyGuardrail) on the prompt and the reply, enforces a 2,000-tokens-per-minute ai-rate-limiting-advanced policy, "
         "translates the call to the Bedrock Converse API and signs it with SigV4 using the ECS task role. Konnect records "
         "tokens and cost per consumer.",
     )
     header(s, "LLM Gateway: Amazon Bedrock with Guardrails and token limits", "One OpenAI-compatible endpoint. Kong signs for Bedrock, so no app needs AWS credentials.")
 
-    s.node(40, 160, 240, 110, "App or agent", ["OpenAI SDK, LangChain,", "Strands, curl", "model: bedrock-chat"], kind="client")
+    s.node(40, 160, 240, 110, "App or agent", ["OpenAI SDK, LangChain,", "Strands, curl", "model: nova-micro"], kind="client")
 
     s.group(360, 110, 480, 310, "Kong AI Gateway  ·  Fargate task", stroke=LIME, label_fill=LIME)
-    s.node(384, 146, 432, 64, "AI Model  bedrock-chat", ["`formats: openai   route: /llm/v1`"], kind="kong")
-    s.node(384, 226, 432, 44, "1  Auth strategy kong-identity", [], kind="plain", center=False)
+    s.node(384, 146, 432, 64, "AI Model  nova-micro", ["`formats: openai   route: /v1`"], kind="kong")
+    s.node(384, 226, 432, 44, "1  Auth strategy kong-identity-oidc", [], kind="plain", center=False)
     s.node(384, 280, 432, 44, "2  Policy ai-aws-guardrails (prompt and reply)", [], kind="plain", center=False)
     s.node(384, 334, 432, 44, "3  Policy ai-rate-limiting-advanced (tokens)", [], kind="plain", center=False)
     s.text(600, 404, "OpenAI request  becomes  Bedrock Converse, SigV4 with the task role", size=12, fill=BAY, anchor="middle")
 
     s.group(920, 110, 320, 230, "Amazon Bedrock", stroke=G300)
-    s.node(944, 146, 272, 64, "Bedrock model", ["Converse API", "Nova Lite (or Claude, ...)"])
+    s.node(944, 146, 272, 64, "Bedrock model", ["Converse API", "Amazon Nova Micro"])
     s.node(944, 262, 272, 64, "Bedrock Guardrails", ["ApplyGuardrail: deny topics,", "prompt attacks, mask PII"])
     s.node(920, 356, 320, 56, "Konnect analytics", ["tokens + cost per consumer"], kind="konnect")
 
@@ -360,7 +361,59 @@ def llm_flow():
 
 
 # ======================================================================
-# 5. Observability flow (Step 7)
+# 4b. Agent flow (Step 7)
+# ======================================================================
+def agent_flow():
+    s = Svg(
+        1280, 560,
+        "Agent flow: an agent on AgentCore that uses the model and tools through Kong",
+        "1: a caller sends an A2A question to Kong at /a2a with a Kong Identity token. 2: Kong checks the token and the Step 8 "
+        "rate limit, then signs the call with SigV4 to the inventory agent on Bedrock AgentCore. The agent reads its Kong "
+        "Identity client secret from AWS Secrets Manager with its own IAM role and gets its own token. 3: it calls Kong's /v1 "
+        "endpoint for Amazon Nova Micro, which Kong signs to Bedrock. 4: Nova asks for tools, and the agent calls Kong's /mcp "
+        "endpoint; Kong calls the inventory API. 5: the agent calls /v1 again and Nova writes the answer, which returns to the caller.",
+    )
+    header(s, "Step 7: one question, every hop through Kong", "The agent knows only Kong's URL. Kong checks every hop, signs for AWS, and records it all under one identity.")
+
+    s.node(40, 200, 200, 88, "Caller", ["any app or agent", "/a2a + token"], kind="client")
+
+    s.group(300, 110, 380, 380, "Kong AI Gateway  ·  Fargate", stroke=LIME, label_fill=LIME)
+    s.node(324, 146, 332, 58, "AI Agent  agentcore-hello", ["/a2a  ·  rate limit (Step 8)"], kind="kong")
+    s.node(324, 236, 332, 58, "AI Model  nova-micro", ["/v1  ·  guardrail + token limit"], kind="kong")
+    s.node(324, 326, 332, 58, "AI MCP Server  inventory-tools", ["/mcp  ·  check_inventory, list_orders"], kind="kong")
+    s.node(324, 416, 332, 48, "kong-identity-oidc on all three", [], kind="plain")
+
+    s.group(760, 110, 480, 380, "AWS", stroke=G300)
+    s.node(784, 146, 260, 76, "AgentCore Runtime", ["inventory agent (Strands)", "IAM inbound auth"])
+    s.node(1060, 146, 160, 76, "Secrets Manager", ["agent's client", "secret"])
+    s.node(784, 248, 260, 52, "Amazon Bedrock", ["Nova Micro, Converse API"])
+    s.node(784, 338, 260, 52, "inventory API", ["sidecar in the Kong task"], kind="plain")
+
+    # 1: caller -> agent route ; 2: Kong -> AgentCore
+    s.path([(240, 244), (290, 244), (290, 175), (324, 175)], "request")
+    s.path([(656, 175), (784, 175)], "request", "SigV4", (720, 167))
+    s.path([(1044, 184), (1060, 184)], "mgmt")
+    # 3/5: the agent calls Kong's /v1 and /mcp (lane at x=740)
+    s.path([(784, 210), (740, 210), (740, 282), (656, 282)], "request")
+    s.path([(740, 282), (740, 372), (656, 372)], "request")
+    # Kong -> Bedrock, Kong -> inventory API
+    s.path([(656, 252), (700, 252), (700, 262), (784, 262)], "request", "SigV4", (712, 245))
+    s.path([(656, 342), (700, 342), (700, 352), (784, 352)], "request", "REST", (712, 335))
+    for i, line in enumerate((
+        "1  Caller asks the agent at /a2a, with a token",
+        "2  Kong signs the call to AgentCore (SigV4)",
+        "3  Agent asks nova-micro at /v1 what to do",
+        "4  Agent calls the tools at /mcp",
+        "5  Agent sends results to /v1; Nova answers",
+    )):
+        s.text(784, 418 + i * 15, line, size=12, fill=BAY)
+    s.text(640, 520, "Asked \u201cIs KONG-456 in stock? And how many orders are pending?\u201d  \u2192  \u201cKONG-456 is out of stock. There are 2 pending orders.\u201d", size=13, weight=700, fill=LIME, anchor="middle")
+    s.legend(40, 548)
+    s.save("step7-agent/01-agent-flow.svg")
+
+
+# ======================================================================
+# 5. Observability flow (Step 9)
 # ======================================================================
 def observability_flow():
     s = Svg(
@@ -375,8 +428,8 @@ def observability_flow():
     )
     header(s, "Observability: Kong's GenAI telemetry in AWS X-Ray and CloudWatch", "One OpenTelemetry policy covers every model, tool and agent call. ADOT, in the same task, delivers it to AWS.")
 
-    s.label(40, 128, "Traffic from Steps 4 to 6")
-    for i, (name, path) in enumerate((("LLM calls", "/llm/v1"), ("MCP tool calls", "/mcp"), ("A2A agent calls", "/a2a"))):
+    s.label(40, 128, "Traffic from Steps 4 to 8")
+    for i, (name, path) in enumerate((("LLM calls", "/v1"), ("MCP tool calls", "/mcp"), ("A2A agent calls", "/a2a"))):
         s.node(40, 146 + i * 76, 220, 60, name, [f"`{path}`"], kind="client")
 
     s.group(340, 110, 560, 330, "Fargate task", stroke=LIME, label_fill=LIME)
@@ -401,7 +454,7 @@ def observability_flow():
     s.path([(876, 220), (930, 220), (930, 270), (984, 270)], "mgmt", "metrics", (930, 250))
     s.path([(1105, 306), (1105, 322)], "mgmt")
     s.legend(40, 508)
-    s.save("step7-observability/01-observability-flow.svg")
+    s.save("step9-observability/01-observability-flow.svg")
 
 
 if __name__ == "__main__":
@@ -409,4 +462,5 @@ if __name__ == "__main__":
     a2a_flow()
     mcp_flow()
     llm_flow()
+    agent_flow()
     observability_flow()

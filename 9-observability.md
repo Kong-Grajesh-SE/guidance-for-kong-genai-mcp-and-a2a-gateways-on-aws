@@ -1,6 +1,6 @@
-# Step 7 (optional): See Kong's AI traffic in AWS X-Ray and CloudWatch
+# Step 9 (optional): See Kong's AI traffic in AWS X-Ray and CloudWatch
 
-[← Step 6](6-llm-gateway-bedrock.md) · **Step 7** · [README →](README.md#test-and-demo)
+[← Step 8](8-rate-limit.md) · **Step 9** · [README →](README.md#test-and-demo)
 
 ## Why this step
 
@@ -8,7 +8,7 @@ Konnect already shows every LLM, MCP and A2A request, with tokens and cost per c
 
 Kong AI Gateway speaks **OpenTelemetry**. Its spans and metrics follow the [OpenTelemetry GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/), such as `gen_ai.request.model`, `gen_ai.usage.input_tokens` and `gen_ai.client.token.usage`. Kong adds its own for A2A and MCP traffic, such as `kong.a2a` spans and `kong.gen_ai.a2a.request.count`. The **AWS Distro for OpenTelemetry (ADOT)** collector delivers them to AWS, signing with the same task role Kong already uses. There's no new credential, and no telemetry agent to run on a host.
 
-![Observability flow: a global OpenTelemetry policy makes Kong export spans and metrics for every LLM, MCP and A2A call to an ADOT collector sidecar on localhost:4318, which sends traces to AWS X-Ray and metrics to CloudWatch; a CloudWatch dashboard shows them, and Konnect analytics keeps working alongside](images/step7-observability/01-observability-flow.svg)
+![Observability flow: a global OpenTelemetry policy makes Kong export spans and metrics for every LLM, MCP and A2A call to an ADOT collector sidecar on localhost:4318, which sends traces to AWS X-Ray and metrics to CloudWatch; a CloudWatch dashboard shows them, and Konnect analytics keeps working alongside](images/step9-observability/01-observability-flow.svg)
 
 ## What it does, in plain English
 
@@ -17,12 +17,12 @@ Kong AI Gateway speaks **OpenTelemetry**. Its spans and metrics follow the [Open
    - Kong's request tracing (`KONG_TRACING_INSTRUMENTATIONS=request`, sampling every request)
    - an IAM policy that lets the task role write to X-Ray and to one CloudWatch log group, and nothing else
    - a **CloudWatch dashboard**, `kong-aigw-ai-traffic`
-2. **Points Kong at it** with one global **OpenTelemetry AI Policy** ([`config/kongctl/07-observability.yaml`](config/kongctl/07-observability.yaml)). It covers every model, MCP server and agent without changing their files.
+2. **Points Kong at it** with one global **OpenTelemetry AI Policy** ([`config/kongctl/09-observability.yaml`](config/kongctl/09-observability.yaml)). It covers every model, MCP server and agent without changing their files.
 3. **Generates traffic**, then finds it as **traces in X-Ray** and **metrics in CloudWatch**.
 
 ## Before you start
 
-- Steps 1 to 6 are complete, and their variables are exported: `source $WORKDIR/env.sh`, plus `PAT` and `KONGCTL_DEFAULT_KONNECT_PAT`.
+- Steps 1 to 6 are complete (7 and 8 are optional for this step), and their variables are exported: `source $WORKDIR/env.sh`, plus `PAT` and `KONGCTL_DEFAULT_KONNECT_PAT`.
 
 ---
 
@@ -47,7 +47,7 @@ aws ecs describe-tasks --region $AWS_REGION --cluster $ECS_CLUSTER \
   --query 'tasks[0].containers[].{name:name,status:lastStatus}' --output table
 ```
 
-You should see `kong`, `echo-api` and `adot-collector`, all `RUNNING`.
+You should see `kong`, `inventory-api` and `adot-collector`, all `RUNNING`.
 
 What the collector does, from its configuration in the stack (`AOT_CONFIG_CONTENT`):
 
@@ -60,7 +60,7 @@ The collector container is marked non-essential. If it stops, Kong keeps serving
 
 ## Point Kong at the collector
 
-[`07-observability.yaml`](config/kongctl/07-observability.yaml) declares one global policy:
+[`09-observability.yaml`](config/kongctl/09-observability.yaml) declares one global policy:
 
 ```yaml
 ai_gateway_policies:
@@ -87,18 +87,19 @@ kongctl apply -f config/kongctl/02-ai-gateway.yaml \
               -f config/kongctl/04-a2a-agent.yaml \
               -f config/kongctl/05-mcp-server.yaml \
               -f config/kongctl/06-llm-bedrock.yaml \
-              -f config/kongctl/07-observability.yaml --auto-approve
+              -f config/kongctl/08-rate-limit.yaml \
+              -f config/kongctl/09-observability.yaml --auto-approve
 ```
 
 ## Generate some traffic
 
-`verify.sh` makes LLM, MCP and A2A calls, including a guardrail block. Run it two or three times:
+[`scripts/traffic.sh`](scripts/traffic.sh) sends a steady mix of LLM, MCP and A2A calls, accepted and rejected:
 
 ```bash
-./scripts/verify.sh && ./scripts/verify.sh
+ROUNDS=10 ./scripts/traffic.sh
 ```
 
-Metrics are pushed every 30 seconds and traces in small batches, so give it a minute.
+After Step 8, some `/a2a` calls come back `429`; those show up in the telemetry too. Metrics are pushed every 30 seconds and traces in small batches, so give it a minute.
 
 ## Traces in AWS X-Ray
 
@@ -110,12 +111,12 @@ aws xray get-trace-summaries --region $AWS_REGION \
   --query 'TraceSummaries[].{id:Id,seconds:Duration,url:Http.HttpURL,status:Http.HttpStatus}' --output table
 ```
 
-Each request through Kong is one trace: `/llm/v1/chat/completions`, `/mcp`, `/a2a`. Open one and look at the attributes Kong recorded:
+Each request through Kong is one trace: `/v1/chat/completions`, `/mcp`, `/a2a`. Open one and look at the attributes Kong recorded:
 
 ```bash
 TRACE_ID=$(aws xray get-trace-summaries --region $AWS_REGION \
   --start-time $(( $(date +%s) - 600 )) --end-time $(date +%s) \
-  --filter-expression 'http.url CONTAINS "/llm/v1"' --query 'TraceSummaries[0].Id' --output text)
+  --filter-expression 'http.url CONTAINS "/v1"' --query 'TraceSummaries[0].Id' --output text)
 
 aws xray batch-get-traces --region $AWS_REGION --trace-ids $TRACE_ID --output json \
   | jq '.Traces[0].Segments[].Document | fromjson | {name, annotations, metadata}'
@@ -181,7 +182,7 @@ Keep both. Konnect answers governance and cost questions. CloudWatch puts Kong i
 
 ## Verify
 
-- `aws xray get-trace-summaries` lists traces for `/llm/v1`, `/mcp` and `/a2a` after you run `verify.sh`.
+- `aws xray get-trace-summaries` lists traces for `/v1`, `/mcp` and `/a2a` after you run `traffic.sh`.
 - `aws cloudwatch list-metrics --namespace KongAIGateway` lists `gen_ai.*` and `kong.gen_ai.*` metrics.
 - The `kong-aigw-ai-traffic` dashboard shows data in its token and A2A widgets.
 
@@ -194,16 +195,16 @@ Keep both. Konnect answers governance and cost questions. CloudWatch puts Kong i
   - Nothing at all in that log means the tasks predate the update. Check for three containers, as shown above.
 - **Kong's log shows connection errors to `localhost:4318`.** The policy is applied but the collector isn't running, usually because observability was turned off in the stack while the policy stayed. Turn it back on, or remove the policy (see below).
 - **Metrics appear, but no traces.** `KONG_TRACING_INSTRUMENTATIONS` is missing from the `kong` container (the tasks predate the update), or `TracingSamplingRate` is `0`.
-- **Traces appear, but no `gen_ai` attributes.** Only LLM requests carry them. Make sure your traffic included `/llm/v1` calls.
-- **More:** see [docs/troubleshooting.md](docs/troubleshooting.md#step-7-observability).
+- **Traces appear, but no `gen_ai` attributes.** Only LLM requests carry them. Make sure your traffic included `/v1` calls.
+- **More:** see [docs/troubleshooting.md](docs/troubleshooting.md#step-9-observability).
 
 ## Tearing this step down
 
 Remove the policy first, so Kong stops exporting. kongctl has no single-policy delete, so use the Konnect API through `kongctl api`:
 
 ```bash
-GW_ID=$(kongctl get ai-gateway kong-aws --output json --jq '.id' -r)
-POLICY_ID=$(kongctl get ai-gateway policies --gateway-name kong-aws opentelemetry --output json --jq '.id' -r)
+GW_ID=$(kongctl get ai-gateway kong-aws-ai --output json --jq '.id' -r)
+POLICY_ID=$(kongctl get ai-gateway policies --gateway-name kong-aws-ai opentelemetry --output json --jq '.id' -r)
 kongctl api delete /v1/ai-gateways/$GW_ID/policies/$POLICY_ID
 ```
 
@@ -217,4 +218,4 @@ aws cloudformation deploy --region $AWS_REGION --stack-name $PROJECT-gateway \
 
 The full teardown in [docs/teardown.md](docs/teardown.md) removes all of this anyway. CloudWatch keeps metrics already recorded until they expire. X-Ray keeps traces for 30 days.
 
-[← Step 6](6-llm-gateway-bedrock.md) · **Step 7** · [README →](README.md#test-and-demo)
+[← Step 8](8-rate-limit.md) · **Step 9** · [README →](README.md#test-and-demo)

@@ -1,4 +1,4 @@
-# Step 7 (optional): send Kong's OpenTelemetry traces and metrics to AWS.
+# Step 9 (optional): send Kong's OpenTelemetry traces and metrics to AWS.
 #
 # A global OpenTelemetry policy covers every model, MCP server and agent on
 # the gateway. It sends OTLP/HTTP to the ADOT collector sidecar in the same
@@ -16,7 +16,8 @@
 #                 -f config/kongctl/04-a2a-agent.yaml \
 #                 -f config/kongctl/05-mcp-server.yaml \
 #                 -f config/kongctl/06-llm-bedrock.yaml \
-#                 -f config/kongctl/07-observability.yaml --auto-approve
+#                 -f config/kongctl/08-rate-limit.yaml \
+#                 -f config/kongctl/09-observability.yaml --auto-approve
 
 _defaults:
   kongctl:
@@ -24,7 +25,7 @@ _defaults:
 
 ai_gateway_policies:
   - ref: opentelemetry
-    ai_gateway: !ref kong-aws
+    ai_gateway: !ref kong-aws-ai
     name: opentelemetry
     display_name: OpenTelemetry to AWS X-Ray and CloudWatch (ADOT sidecar)
     type: opentelemetry

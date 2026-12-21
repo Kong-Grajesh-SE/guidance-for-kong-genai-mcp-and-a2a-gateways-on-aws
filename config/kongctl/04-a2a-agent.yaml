@@ -3,27 +3,30 @@
 # Callers present a Kong Identity token. Kong checks it, then signs the
 # upstream call with AWS SigV4 using the ECS task role, so AgentCore keeps its
 # default IAM inbound auth and no caller ever holds AWS credentials.
+# (SigV4 from the default credential chain was tested on EKS Pod Identity with
+# Kong AI Gateway 2.3.1; on Fargate the same chain reads the task role.)
 #
 # Needs:  AGENTCORE_URL  the runtime's invocation URL (built in Step 4)
 #
 # Apply (with the earlier files):
 #   kongctl apply -f config/kongctl/02-ai-gateway.yaml \
 #                 -f config/kongctl/03b-auth-strategy.yaml \
-#                 -f config/kongctl/04-a2a-agent.yaml --pat $PAT
+#                 -f config/kongctl/04-a2a-agent.yaml --auto-approve
 
 _defaults:
   kongctl:
     namespace: kong-aws-guidance
 
 ai_gateway_agents:
-  - ref: hello-agent
-    ai_gateway: !ref kong-aws
-    name: hello-agent
-    display_name: Hello World agent on Bedrock AgentCore
+  - ref: agentcore-hello
+    ai_gateway: !ref kong-aws-ai
+    name: agentcore-hello
+    display_name: AgentCore Hello World Agent
     type: a2a
     enabled: true
     access:
-      auth_strategies: [kong-identity]
+      auth_strategies:
+        - !ref kong-identity-oidc
     config:
       url: !env AGENTCORE_URL
       route:

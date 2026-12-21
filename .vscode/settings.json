@@ -1,0 +1,9 @@
+{
+  "yaml.customTags": [
+    "!env scalar",
+    "!ref scalar",
+    "!file scalar",
+    "!secret mapping",
+    "!lookup mapping"
+  ]
+}
